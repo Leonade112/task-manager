@@ -1,0 +1,16 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local runtime config & shortcuts
+*.cfg
+*.lnk
+modules/
+PawnIOLib.dll
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
