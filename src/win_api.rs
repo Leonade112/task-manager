@@ -33,6 +33,9 @@ use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, 
 use windows_sys::Win32::System::ProcessStatus::{
     K32EmptyWorkingSet, K32GetPerformanceInfo, PERFORMANCE_INFORMATION,
 };
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+};
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Services::{CloseServiceHandle, SC_HANDLE};
 use windows_sys::Win32::System::SystemInformation::{
@@ -48,6 +51,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetIconInfo, HICON, ICONINFO, SW_SHOWNORMAL};
+
+use crate::i18n::Lang;
 
 // ===== NTSTATUS 常用状态码 =====
 pub const STATUS_INFO_LENGTH_MISMATCH: NTSTATUS = 0xC000_0004_u32 as NTSTATUS;
@@ -757,12 +762,18 @@ pub unsafe fn unicode_string_to_string(us: &UNICODE_STRING) -> String {
     String::from_utf16_lossy(slice)
 }
 
-// ===== Win10/11 原生浅色主题动态封装（uxtheme.dll + DWM，零静态链接依赖） =====
+// ===== Win10/11 原生深浅色主题动态封装（uxtheme.dll 序号 + DWM，零静态链接依赖） =====
 type SetWindowThemeFn =
     unsafe extern "system" fn(hwnd: HWND, sub_app_name: PCWSTR, sub_id_list: PCWSTR) -> i32;
+type AllowDarkModeForWindowFn = unsafe extern "system" fn(hwnd: HWND, allow: BOOL) -> BOOL;
+type SetPreferredAppModeFn = unsafe extern "system" fn(app_mode: i32) -> i32;
+type FlushMenuThemesFn = unsafe extern "system" fn();
 
 struct UxThemeApi {
     set_window_theme: Option<SetWindowThemeFn>,
+    allow_dark_mode_for_window: Option<AllowDarkModeForWindowFn>,
+    set_preferred_app_mode: Option<SetPreferredAppModeFn>,
+    flush_menu_themes: Option<FlushMenuThemesFn>,
 }
 
 static UXTHEME_API: OnceLock<UxThemeApi> = OnceLock::new();
@@ -776,17 +787,45 @@ fn uxtheme() -> &'static UxThemeApi {
         if hmod.is_null() {
             return UxThemeApi {
                 set_window_theme: None,
+                allow_dark_mode_for_window: None,
+                set_preferred_app_mode: None,
+                flush_menu_themes: None,
             };
         }
 
         let resolve_name = |name: PCSTR| -> Option<*const c_void> {
             GetProcAddress(hmod, name).map(|f| f as *const c_void)
         };
+        let resolve_ord = |ord: usize| -> Option<*const c_void> {
+            GetProcAddress(hmod, ord as PCSTR).map(|f| f as *const c_void)
+        };
 
         UxThemeApi {
             set_window_theme: resolve_name(s!("SetWindowTheme")).map(|p| transmute(p)),
+            allow_dark_mode_for_window: resolve_ord(133).map(|p| transmute(p)),
+            set_preferred_app_mode: resolve_ord(135).map(|p| transmute(p)),
+            flush_menu_themes: resolve_ord(136).map(|p| transmute(p)),
         }
     })
+}
+
+/// 实时切换 Win10/11 原生菜单与滚动条暗黑/浅色模式（无白边穿帮）
+pub fn apply_uxtheme_dark_mode(hwnd: HWND, dark: bool) {
+    let api = uxtheme();
+    unsafe {
+        if let Some(f) = api.set_preferred_app_mode {
+            // 2 = ForceDark, 3 = ForceLight
+            let _ = f(if dark { 2 } else { 3 });
+        }
+        if !hwnd.is_null() {
+            if let Some(f) = api.allow_dark_mode_for_window {
+                let _ = f(hwnd, if dark { 1 } else { 0 });
+            }
+        }
+        if let Some(f) = api.flush_menu_themes {
+            f();
+        }
+    }
 }
 
 /// 读取逻辑核心数（GetSystemInfo）
@@ -1005,19 +1044,25 @@ fn rm_api() -> &'static RestartManagerApi {
 }
 
 /// 动态调用 Restart Manager 查询正在锁定目标文件的全部进程（兼容管理员窗口，零驱动零静态依赖）
-pub fn find_file_lockers(file_path: &str) -> Result<Vec<FileLockerInfo>, String> {
+pub fn find_file_lockers(file_path: &str, lang: Lang) -> Result<Vec<FileLockerInfo>, String> {
     let api = rm_api();
     let (Some(start), Some(register), Some(get_list), Some(end)) =
         (api.start, api.register, api.get_list, api.end)
     else {
-        return Err("系统未提供 rstrtmgr.dll，无法查询文件占用".to_owned());
+        return Err(match lang {
+            Lang::ZhCn => "系统未提供 rstrtmgr.dll，无法查询文件占用".to_owned(),
+            Lang::EnUs => "rstrtmgr.dll is unavailable on this system".to_owned(),
+        });
     };
 
     let mut session: u32 = 0;
     let mut key_buf = [0u16; 64];
     let err = unsafe { start(&mut session, 0, key_buf.as_mut_ptr()) };
     if err != ERROR_SUCCESS {
-        return Err(format!("启动 Restart Manager 会话失败（错误码 {err}）"));
+        return Err(match lang {
+            Lang::ZhCn => format!("启动 Restart Manager 会话失败（错误码 {err}）"),
+            Lang::EnUs => format!("Failed to start Restart Manager session (error {err})"),
+        });
     }
 
     struct SessionGuard(u32, RmEndSessionFn);
@@ -1044,7 +1089,10 @@ pub fn find_file_lockers(file_path: &str) -> Result<Vec<FileLockerInfo>, String>
         )
     };
     if err != ERROR_SUCCESS {
-        return Err(format!("注册文件路径失败（错误码 {err}）"));
+        return Err(match lang {
+            Lang::ZhCn => format!("注册文件路径失败（错误码 {err}）"),
+            Lang::EnUs => format!("Failed to register file path (error {err})"),
+        });
     }
 
     let mut needed: u32 = 0;
@@ -1055,7 +1103,10 @@ pub fn find_file_lockers(file_path: &str) -> Result<Vec<FileLockerInfo>, String>
         return Ok(Vec::new());
     }
     if first != ERROR_MORE_DATA && first != ERROR_SUCCESS {
-        return Err(format!("查询文件占用列表失败（错误码 {first}）"));
+        return Err(match lang {
+            Lang::ZhCn => format!("查询文件占用列表失败（错误码 {first}）"),
+            Lang::EnUs => format!("Failed to query file lockers (error {first})"),
+        });
     }
 
     let mut infos: Vec<RmProcessInfo> =
@@ -1099,7 +1150,10 @@ pub fn find_file_lockers(file_path: &str) -> Result<Vec<FileLockerInfo>, String>
             );
             continue;
         }
-        return Err(format!("获取文件占用列表失败（错误码 {status}）"));
+        return Err(match lang {
+            Lang::ZhCn => format!("获取文件占用列表失败（错误码 {status}）"),
+            Lang::EnUs => format!("Failed to read file locker list (error {status})"),
+        });
     }
 
     Ok(Vec::new())
@@ -1138,7 +1192,7 @@ type GetOpenFileNameWFn = unsafe extern "system" fn(*mut OpenFileNameW) -> BOOL;
 static GET_OPEN_FILE_NAME: OnceLock<Option<GetOpenFileNameWFn>> = OnceLock::new();
 
 /// 弹出 Windows 原生文件选择对话框，用于选择待排查占用的目标文件
-pub fn pick_file_dialog(owner: HWND) -> Option<String> {
+pub fn pick_file_dialog(owner: HWND, lang: Lang) -> Option<String> {
     let func = (*GET_OPEN_FILE_NAME.get_or_init(|| unsafe {
         let hmod = LoadLibraryExW(w!("comdlg32.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if hmod.is_null() {
@@ -1148,8 +1202,13 @@ pub fn pick_file_dialog(owner: HWND) -> Option<String> {
     }))?;
 
     let mut file_buf = vec![0u16; 4096];
-    let filter: Vec<u16> = "所有文件 (*.*)\0*.*\0\0".encode_utf16().collect();
-    let title = to_wide("选择需要排查占用的文件");
+    let filter: Vec<u16> = match lang {
+        Lang::ZhCn => "所有文件 (*.*)\0*.*\0\0",
+        Lang::EnUs => "All Files (*.*)\0*.*\0\0",
+    }
+    .encode_utf16()
+    .collect();
+    let title = to_wide(lang.strings().dlg_file_lock_picker);
 
     let mut ofn: OpenFileNameW = unsafe { std::mem::zeroed() };
     ofn.l_struct_size = size_of::<OpenFileNameW>() as u32;
@@ -1175,19 +1234,33 @@ pub fn pick_file_dialog(owner: HWND) -> Option<String> {
     }
 }
 
-/// 明确关闭沉浸深色标题栏（DWMWA_USE_IMMERSIVE_DARK_MODE = 0），并在 Win11 上无缝融入浅灰画布
-pub fn enable_light_title_bar(hwnd: HWND, caption_colorref: u32, border_colorref: u32) {
+/// 实时切换 Win10/11 标题栏深浅色模式（DWMWA_USE_IMMERSIVE_DARK_MODE = 20 / 19）及标题栏/边框配色
+pub fn apply_title_bar_theme(
+    hwnd: HWND,
+    dark: bool,
+    caption_colorref: u32,
+    border_colorref: u32,
+) {
     if hwnd.is_null() {
         return;
     }
     unsafe {
-        let dark: u32 = 0;
-        let _ = DwmSetWindowAttribute(
+        let dark_val: u32 = if dark { 1 } else { 0 };
+        if DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-            &dark as *const u32 as *const c_void,
+            &dark_val as *const u32 as *const c_void,
             size_of::<u32>() as u32,
-        );
+        ) != 0
+        {
+            const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE_OLD,
+                &dark_val as *const u32 as *const c_void,
+                size_of::<u32>() as u32,
+            );
+        }
 
         const DWMWA_BORDER_COLOR_ATTR: u32 = 34;
         const DWMWA_CAPTION_COLOR_ATTR: u32 = 35;
@@ -1232,6 +1305,59 @@ pub fn copy_text_to_clipboard(owner: HWND, text: &str) -> bool {
         CloseClipboard();
         ok
     }
+}
+
+/// 查询 Windows 当前系统“应用主题模式”是否为浅色（AppsUseLightTheme = 1 为白天，0 为午夜）
+pub fn query_system_apps_use_light_theme() -> bool {
+    let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value_name = to_wide("AppsUseLightTheme");
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return true;
+    }
+    let mut val: u32 = 1;
+    let mut len: u32 = size_of::<u32>() as u32;
+    let mut val_type: u32 = 0;
+    let ok = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            null(),
+            &mut val_type,
+            (&mut val as *mut u32) as *mut u8,
+            &mut len,
+        )
+    };
+    unsafe { RegCloseKey(hkey) };
+    if ok == ERROR_SUCCESS && val_type == REG_DWORD {
+        val != 0
+    } else {
+        true
+    }
+}
+
+/// 在 Windows 资源管理器中打开并高亮选中指定文件（用于设置页点击 smart-task-manager.cfg 链接）
+pub fn open_file_selected_in_explorer(file: &std::path::Path) -> bool {
+    if !file.exists() {
+        if let Some(dir) = file.parent() {
+            return open_directory_in_explorer(dir);
+        }
+    }
+    let args = to_wide(&format!("/select,\"{}\"", file.display()));
+    let res = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            w!("explorer.exe"),
+            args.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (res as usize) > 32
 }
 
 /// 在 Windows 资源管理器中打开指定文件夹（用于一键打开 PawnIO 模块放置目录）
@@ -1741,7 +1867,8 @@ pub mod gdiplus {
         })
     }
 
-    /// 柔和微投影圆角卡片（3 层渐淡投影 0x03/0x06/0x09 + 纯白/自定义卡片表面 + 细腻描边）
+    /// 柔和微投影圆角卡片（自适应白天/午夜模式：3 层透明黑柔和投影 + 卡片表面 + 细腻描边）
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw_elevated_card(
         hdc: HDC,
         x: f32,
@@ -1751,26 +1878,36 @@ pub mod gdiplus {
         radius: f32,
         fill_argb: u32,
         stroke_argb: Option<(u32, f32)>,
+        dark_mode: bool,
     ) -> bool {
         if w <= 2.0 || h <= 2.0 {
             return false;
         }
         with_graphics(hdc, |a, g| {
-            // 3 层向下方扩散的极淡透明黑柔和投影（由远到近叠加）
-            const SHADOWS: [(f32, f32, f32, f32, u32); 3] = [
-                (-1.0, 3.0, 2.0, 1.5, 0x0300_0000),
-                (-0.5, 2.0, 1.0, 0.8, 0x0600_0000),
-                (0.0, 1.0, 0.0, 0.2, 0x0900_0000),
-            ];
-            for (dx, dy, dw, dr, col) in SHADOWS {
-                let sp = make_round_rect_path(a, x + dx, y + dy, w + dw, h, radius + dr);
-                if !sp.is_null() {
-                    let mut b = null_mut();
-                    if (a.create_solid_fill)(col, &mut b) == 0 && !b.is_null() {
-                        (a.fill_path)(g, b, sp);
-                        (a.delete_brush)(b);
+            if !crate::theme::is_lightweight_ui() {
+                let shadows: [(f32, f32, f32, f32, u32); 3] = if dark_mode {
+                    [
+                        (-1.0, 3.0, 2.0, 1.5, 0x1600_0000),
+                        (-0.5, 2.0, 1.0, 0.8, 0x2200_0000),
+                        (0.0, 1.0, 0.0, 0.2, 0x3000_0000),
+                    ]
+                } else {
+                    [
+                        (-1.0, 3.0, 2.0, 1.5, 0x0300_0000),
+                        (-0.5, 2.0, 1.0, 0.8, 0x0600_0000),
+                        (0.0, 1.0, 0.0, 0.2, 0x0900_0000),
+                    ]
+                };
+                for (dx, dy, dw, dr, col) in shadows {
+                    let sp = make_round_rect_path(a, x + dx, y + dy, w + dw, h, radius + dr);
+                    if !sp.is_null() {
+                        let mut b = null_mut();
+                        if (a.create_solid_fill)(col, &mut b) == 0 && !b.is_null() {
+                            (a.fill_path)(g, b, sp);
+                            (a.delete_brush)(b);
+                        }
+                        (a.delete_path)(sp);
                     }
-                    (a.delete_path)(sp);
                 }
             }
 
@@ -1794,21 +1931,39 @@ pub mod gdiplus {
         })
     }
 
-    /// Apple 分段控制器纯白滑块（带极轻 1px 悬浮微影与细腻高光边）
-    pub unsafe fn draw_segment_thumb(hdc: HDC, x: f32, y: f32, w: f32, h: f32, radius: f32) -> bool {
+    /// Apple 分段控制器滑块（支持白天纯白滑块 / 午夜深岩灰浮层滑块）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_segment_thumb(
+        hdc: HDC,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        fill_argb: u32,
+        border_argb: u32,
+        dark_mode: bool,
+    ) -> bool {
         if w <= 2.0 || h <= 2.0 {
             return false;
         }
         with_graphics(hdc, |a, g| {
-            for (dy, col) in [(1.8f32, 0x0800_0000u32), (0.9f32, 0x0E00_0000u32)] {
-                let sp = make_round_rect_path(a, x, y + dy, w, h, radius);
-                if !sp.is_null() {
-                    let mut b = null_mut();
-                    if (a.create_solid_fill)(col, &mut b) == 0 && !b.is_null() {
-                        (a.fill_path)(g, b, sp);
-                        (a.delete_brush)(b);
+            if !crate::theme::is_lightweight_ui() {
+                let shadows = if dark_mode {
+                    [(1.8f32, 0x1E00_0000u32), (0.9f32, 0x2C00_0000u32)]
+                } else {
+                    [(1.8f32, 0x0800_0000u32), (0.9f32, 0x0E00_0000u32)]
+                };
+                for (dy, col) in shadows {
+                    let sp = make_round_rect_path(a, x, y + dy, w, h, radius);
+                    if !sp.is_null() {
+                        let mut b = null_mut();
+                        if (a.create_solid_fill)(col, &mut b) == 0 && !b.is_null() {
+                            (a.fill_path)(g, b, sp);
+                            (a.delete_brush)(b);
+                        }
+                        (a.delete_path)(sp);
                     }
-                    (a.delete_path)(sp);
                 }
             }
             let path = make_round_rect_path(a, x, y, w, h, radius);
@@ -1816,12 +1971,12 @@ pub mod gdiplus {
                 return;
             }
             let mut fb = null_mut();
-            if (a.create_solid_fill)(0xFFFF_FFFF, &mut fb) == 0 && !fb.is_null() {
+            if (a.create_solid_fill)(fill_argb, &mut fb) == 0 && !fb.is_null() {
                 (a.fill_path)(g, fb, path);
                 (a.delete_brush)(fb);
             }
             let mut p = null_mut();
-            if (a.create_pen)(0x1800_0000, 1.0, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
+            if (a.create_pen)(border_argb, 1.0, UNIT_PIXEL, &mut p) == 0 && !p.is_null() {
                 (a.draw_path)(g, p, path);
                 (a.delete_pen)(p);
             }
@@ -2246,6 +2401,282 @@ pub mod gdiplus {
         })
     }
 
+    /// Apple SF Symbols 风格侧边栏“网络连接”节点拓扑小图标（network）
+    pub unsafe fn draw_icon_nav_network(
+        hdc: HDC,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        stroke_w: f32,
+        colorref: u32,
+    ) -> bool {
+        let argb = colorref_to_argb(0xFF, colorref);
+        with_graphics(hdc, |a, g| {
+            let mut pen = null_mut();
+            if (a.create_pen)(argb, stroke_w, UNIT_PIXEL, &mut pen) != 0 || pen.is_null() {
+                return;
+            }
+            (a.set_pen_join)(pen, LINE_JOIN_ROUND);
+            (a.set_pen_start_cap)(pen, LINE_CAP_ROUND);
+            (a.set_pen_end_cap)(pen, LINE_CAP_ROUND);
+
+            // 精致经纬地球/端口网络轮廓（外圆 + 竖向椭圆子午线 + 横向纬线）
+            let d = size * 0.84;
+            let r = d * 0.5;
+            (a.draw_ellipse)(g, pen, cx - r, cy - r, d, d);
+            let mx = d * 0.44;
+            (a.draw_ellipse)(g, pen, cx - mx * 0.5, cy - r, mx, d);
+            (a.draw_line)(g, pen, cx - r, cy, cx + r, cy);
+            (a.delete_pen)(pen);
+        })
+    }
+
+    /// Apple SF Symbols 风格侧边栏“偏好设置”齿轮小图标（gearshape）
+    pub unsafe fn draw_icon_nav_settings(
+        hdc: HDC,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        stroke_w: f32,
+        colorref: u32,
+    ) -> bool {
+        let argb = colorref_to_argb(0xFF, colorref);
+        with_graphics(hdc, |a, g| {
+            let mut pen = null_mut();
+            if (a.create_pen)(argb, stroke_w, UNIT_PIXEL, &mut pen) != 0 || pen.is_null() {
+                return;
+            }
+            (a.set_pen_join)(pen, LINE_JOIN_ROUND);
+            (a.set_pen_start_cap)(pen, LINE_CAP_ROUND);
+            (a.set_pen_end_cap)(pen, LINE_CAP_ROUND);
+
+            let inner_d = size * 0.30;
+            let mid_d = size * 0.60;
+            (a.draw_ellipse)(
+                g,
+                pen,
+                cx - inner_d * 0.5,
+                cy - inner_d * 0.5,
+                inner_d,
+                inner_d,
+            );
+            (a.draw_ellipse)(g, pen, cx - mid_d * 0.5, cy - mid_d * 0.5, mid_d, mid_d);
+            let r1 = mid_d * 0.5;
+            let r2 = size * 0.44;
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sa, ca) = ang.sin_cos();
+                (a.draw_line)(
+                    g,
+                    pen,
+                    cx + ca * r1,
+                    cy + sa * r1,
+                    cx + ca * r2,
+                    cy + sa * r2,
+                );
+            }
+            (a.delete_pen)(pen);
+        })
+    }
+
+    /// 进程名右侧 13px 抗锯齿绿色效率小叶子图标（EcoQoS）
+    pub unsafe fn draw_icon_eco_leaf(
+        hdc: HDC,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        stroke_w: f32,
+        colorref: u32,
+    ) -> bool {
+        let argb = colorref_to_argb(0xFF, colorref);
+        let fill_argb = colorref_to_argb(0x28, colorref);
+        with_graphics(hdc, |a, g| {
+            let half = size * 0.40;
+            let mut path = null_mut();
+            if (a.create_path)(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                let x0 = cx - half;
+                let y0 = cy + half * 0.85;
+                let x1 = cx + half;
+                let y1 = cy - half * 0.85;
+                let top_pts = [
+                    GpPointF { x: x0, y: y0 },
+                    GpPointF { x: cx - half * 0.72, y: cy - half * 0.55 },
+                    GpPointF { x: x1, y: y1 },
+                    GpPointF { x: cx + half * 0.75, y: cy + half * 0.45 },
+                    GpPointF { x: x0, y: y0 },
+                ];
+                (a.add_path_curve2)(path, top_pts.as_ptr(), top_pts.len() as i32, 0.35);
+                (a.close_path_figure)(path);
+                let mut fb = null_mut();
+                if (a.create_solid_fill)(fill_argb, &mut fb) == 0 && !fb.is_null() {
+                    (a.fill_path)(g, fb, path);
+                    (a.delete_brush)(fb);
+                }
+                let mut pen = null_mut();
+                if (a.create_pen)(argb, stroke_w, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null() {
+                    (a.set_pen_join)(pen, LINE_JOIN_ROUND);
+                    (a.set_pen_start_cap)(pen, LINE_CAP_ROUND);
+                    (a.set_pen_end_cap)(pen, LINE_CAP_ROUND);
+                    (a.draw_path)(g, pen, path);
+                    (a.draw_line)(
+                        g,
+                        pen,
+                        x0 - half * 0.16,
+                        y0 + half * 0.16,
+                        cx + half * 0.46,
+                        cy - half * 0.36,
+                    );
+                    (a.delete_pen)(pen);
+                }
+                (a.delete_path)(path);
+            }
+        })
+    }
+
+    /// 侧边栏“隐藏到托盘”Ghost 按钮 14px 迷你托盘下收图标
+    pub unsafe fn draw_icon_tray(
+        hdc: HDC,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        stroke_w: f32,
+        colorref: u32,
+    ) -> bool {
+        let argb = colorref_to_argb(0xFF, colorref);
+        with_graphics(hdc, |a, g| {
+            let mut pen = null_mut();
+            if (a.create_pen)(argb, stroke_w, UNIT_PIXEL, &mut pen) != 0 || pen.is_null() {
+                return;
+            }
+            (a.set_pen_join)(pen, LINE_JOIN_ROUND);
+            (a.set_pen_start_cap)(pen, LINE_CAP_ROUND);
+            (a.set_pen_end_cap)(pen, LINE_CAP_ROUND);
+
+            let hw = size * 0.42;
+            let top_y = cy + size * 0.06;
+            let bot_y = cy + size * 0.38;
+            let tray_pts = [
+                GpPointF { x: cx - hw, y: top_y },
+                GpPointF { x: cx - hw, y: bot_y },
+                GpPointF { x: cx + hw, y: bot_y },
+                GpPointF { x: cx + hw, y: top_y },
+            ];
+            (a.draw_lines)(g, pen, tray_pts.as_ptr(), tray_pts.len() as i32);
+
+            let arrow_top = cy - size * 0.38;
+            let arrow_tip = cy + size * 0.14;
+            let arm = size * 0.20;
+            (a.draw_line)(g, pen, cx, arrow_top, cx, arrow_tip);
+            let tip_pts = [
+                GpPointF { x: cx - arm, y: arrow_tip - arm },
+                GpPointF { x: cx, y: arrow_tip },
+                GpPointF { x: cx + arm, y: arrow_tip - arm },
+            ];
+            (a.draw_lines)(g, pen, tip_pts.as_ptr(), tip_pts.len() as i32);
+            (a.delete_pen)(pen);
+        })
+    }
+
+    /// macOS 胶囊切换开关（用于设置页“开机自启 / 关闭最小化到托盘”）
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_toggle_switch(
+        hdc: HDC,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        on: bool,
+        on_bg_cr: u32,
+        off_bg_cr: u32,
+        thumb_cr: u32,
+    ) -> bool {
+        if w <= 8.0 || h <= 4.0 {
+            return false;
+        }
+        with_graphics(hdc, |a, g| {
+            let track_cr = if on { on_bg_cr } else { off_bg_cr };
+            let track_path = make_round_rect_path(a, x, y, w, h, h * 0.5);
+            if !track_path.is_null() {
+                let mut b = null_mut();
+                if (a.create_solid_fill)(colorref_to_argb(0xFF, track_cr), &mut b) == 0
+                    && !b.is_null()
+                {
+                    (a.fill_path)(g, b, track_path);
+                    (a.delete_brush)(b);
+                }
+                (a.delete_path)(track_path);
+            }
+            let pad = (h * 0.13).max(1.8);
+            let td = (h - pad * 2.0).max(6.0);
+            let tx = if on { x + w - pad - td } else { x + pad };
+            let ty = y + pad;
+            let mut tb = null_mut();
+            if (a.create_solid_fill)(colorref_to_argb(0xFF, thumb_cr), &mut tb) == 0
+                && !tb.is_null()
+            {
+                (a.fill_ellipse)(g, tb, tx, ty, td, td);
+                (a.delete_brush)(tb);
+            }
+        })
+    }
+
+    /// Apple SF Symbols 风格侧边栏主题矢量小图标（太阳 sun.max / 月牙 moon）
+    pub unsafe fn draw_icon_sun_moon(
+        hdc: HDC,
+        cx: f32,
+        cy: f32,
+        size: f32,
+        is_midnight: bool,
+        stroke_w: f32,
+        colorref: u32,
+    ) -> bool {
+        let argb = colorref_to_argb(0xFF, colorref);
+        with_graphics(hdc, |a, g| {
+            let mut pen = null_mut();
+            if (a.create_pen)(argb, stroke_w, UNIT_PIXEL, &mut pen) != 0 || pen.is_null() {
+                return;
+            }
+            (a.set_pen_join)(pen, LINE_JOIN_ROUND);
+            (a.set_pen_start_cap)(pen, LINE_CAP_ROUND);
+            (a.set_pen_end_cap)(pen, LINE_CAP_ROUND);
+
+            if is_midnight {
+                // 弯月符号（两段圆弧构成新月轮廓）
+                let r = size * 0.37;
+                let mut path = null_mut();
+                if (a.create_path)(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                    (a.add_path_arc)(path, cx - r, cy - r, r * 2.0, r * 2.0, -70.0, 240.0);
+                    let ir = r * 0.78;
+                    (a.add_path_arc)(
+                        path,
+                        cx - ir + r * 0.42,
+                        cy - ir - r * 0.16,
+                        ir * 2.0,
+                        ir * 2.0,
+                        150.0,
+                        -165.0,
+                    );
+                    (a.close_path_figure)(path);
+                    (a.draw_path)(g, pen, path);
+                    (a.delete_path)(path);
+                }
+            } else {
+                // 太阳符号（中心圆环 + 8 条短射线）
+                let cr = size * 0.19;
+                (a.draw_ellipse)(g, pen, cx - cr, cy - cr, cr * 2.0, cr * 2.0);
+                let r1 = size * 0.31;
+                let r2 = size * 0.43;
+                for i in 0..8 {
+                    let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                    let (sa, ca) = ang.sin_cos();
+                    (a.draw_line)(g, pen, cx + ca * r1, cy + sa * r1, cx + ca * r2, cy + sa * r2);
+                }
+            }
+            (a.delete_pen)(pen);
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_checkbox_on_graphics(
         a: &GdipApi,
         g: *mut c_void,
@@ -2255,6 +2686,7 @@ pub mod gdiplus {
         checked: bool,
         accent_cr: u32,
         border_cr: u32,
+        unchecked_fill_cr: u32,
     ) {
         let radius = (size * 0.28).max(3.5);
         let path = make_round_rect_path(a, x, y, size, size, radius);
@@ -2265,7 +2697,10 @@ pub mod gdiplus {
                     colorref_to_argb(0xFF, accent_cr),
                 )
             } else {
-                (0xFFFF_FFFF, colorref_to_argb(0xFF, border_cr))
+                (
+                    colorref_to_argb(0xFF, unchecked_fill_cr),
+                    colorref_to_argb(0xFF, border_cr),
+                )
             };
             let mut b = null_mut();
             if (a.create_solid_fill)(fill_c, &mut b) == 0 && !b.is_null() {
@@ -2314,6 +2749,7 @@ pub mod gdiplus {
     }
 
     /// 抗锯齿复选框（直接绘制到目标 HDC，用于 ListView Col 0 自绘）
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw_checkbox(
         hdc: HDC,
         x: f32,
@@ -2322,9 +2758,20 @@ pub mod gdiplus {
         checked: bool,
         accent_cr: u32,
         border_cr: u32,
+        unchecked_fill_cr: u32,
     ) -> bool {
         with_graphics(hdc, |a, g| {
-            draw_checkbox_on_graphics(a, g, x, y, size, checked, accent_cr, border_cr);
+            draw_checkbox_on_graphics(
+                a,
+                g,
+                x,
+                y,
+                size,
+                checked,
+                accent_cr,
+                border_cr,
+                unchecked_fill_cr,
+            );
         })
     }
 
@@ -2335,6 +2782,7 @@ pub mod gdiplus {
         checked: bool,
         accent_cr: u32,
         border_cr: u32,
+        unchecked_fill_cr: u32,
     ) -> Option<HBITMAP> {
         let a = api()?;
         if sz <= 4 {
@@ -2376,7 +2824,17 @@ pub mod gdiplus {
                 (a.set_pixel_offset)(g, PIXEL_OFFSET_MODE_HIGH_QUALITY);
                 let pad = 1.0f32;
                 let size = (sz as f32 - pad * 2.0).max(4.0);
-                draw_checkbox_on_graphics(a, g, pad, pad, size, checked, accent_cr, border_cr);
+                draw_checkbox_on_graphics(
+                    a,
+                    g,
+                    pad,
+                    pad,
+                    size,
+                    checked,
+                    accent_cr,
+                    border_cr,
+                    unchecked_fill_cr,
+                );
                 (a.delete_graphics)(g);
                 true
             } else {
@@ -2419,42 +2877,45 @@ pub mod gdiplus {
             );
 
             let tension = 0.22f32;
+            let lightweight = crate::theme::is_lightweight_ui();
 
-            // 1. 构造闭合曲线面积路径并应用 25% -> 0% 垂直线性渐变填充
-            let mut path = null_mut();
-            if (a.create_path)(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
-                (a.add_path_line)(path, pts[0].x, baseline_y, pts[0].x, pts[0].y);
-                (a.add_path_curve2)(path, pts.as_ptr(), pts.len() as i32, tension);
-                let last = pts[pts.len() - 1];
-                (a.add_path_line)(path, last.x, last.y, last.x, baseline_y);
-                (a.close_path_figure)(path);
+            if !lightweight {
+                // 1. 构造闭合曲线面积路径并应用 25% -> 0% 垂直线性渐变填充
+                let mut path = null_mut();
+                if (a.create_path)(FILL_MODE_ALTERNATE, &mut path) == 0 && !path.is_null() {
+                    (a.add_path_line)(path, pts[0].x, baseline_y, pts[0].x, pts[0].y);
+                    (a.add_path_curve2)(path, pts.as_ptr(), pts.len() as i32, tension);
+                    let last = pts[pts.len() - 1];
+                    (a.add_path_line)(path, last.x, last.y, last.x, baseline_y);
+                    (a.close_path_figure)(path);
 
-                let grad_rc = GpRectF {
-                    x: clip_rect.x,
-                    y: clip_rect.y,
-                    width: clip_rect.width.max(1.0),
-                    height: (baseline_y - clip_rect.y).max(2.0),
-                };
-                let c_top = colorref_to_argb(0x40, theme_colorref); // 25% 透明度
-                let c_bot = colorref_to_argb(0x00, theme_colorref); // 0% 完全透明
-                let mut grad_b = null_mut();
-                if (a.create_line_brush)(
-                    &grad_rc,
-                    c_top,
-                    c_bot,
-                    LINEAR_GRADIENT_VERTICAL,
-                    WRAP_MODE_TILE_FLIP_XY,
-                    &mut grad_b,
-                ) == 0
-                    && !grad_b.is_null()
-                {
-                    (a.fill_path)(g, grad_b, path);
-                    (a.delete_brush)(grad_b);
+                    let grad_rc = GpRectF {
+                        x: clip_rect.x,
+                        y: clip_rect.y,
+                        width: clip_rect.width.max(1.0),
+                        height: (baseline_y - clip_rect.y).max(2.0),
+                    };
+                    let c_top = colorref_to_argb(0x40, theme_colorref); // 25% 透明度
+                    let c_bot = colorref_to_argb(0x00, theme_colorref); // 0% 完全透明
+                    let mut grad_b = null_mut();
+                    if (a.create_line_brush)(
+                        &grad_rc,
+                        c_top,
+                        c_bot,
+                        LINEAR_GRADIENT_VERTICAL,
+                        WRAP_MODE_TILE_FLIP_XY,
+                        &mut grad_b,
+                    ) == 0
+                        && !grad_b.is_null()
+                    {
+                        (a.fill_path)(g, grad_b, path);
+                        (a.delete_brush)(grad_b);
+                    }
+                    (a.delete_path)(path);
                 }
-                (a.delete_path)(path);
             }
 
-            // 2. 顶部 2px 抗锯齿平滑曲线描边
+            // 2. 顶部抗锯齿曲线 / 轻量化纯色折线描边
             let line_argb = colorref_to_argb(0xFF, theme_colorref);
             let mut pen = null_mut();
             if (a.create_pen)(line_argb, stroke_width, UNIT_PIXEL, &mut pen) == 0 && !pen.is_null()
@@ -2462,7 +2923,11 @@ pub mod gdiplus {
                 (a.set_pen_join)(pen, LINE_JOIN_ROUND);
                 (a.set_pen_start_cap)(pen, LINE_CAP_ROUND);
                 (a.set_pen_end_cap)(pen, LINE_CAP_ROUND);
-                (a.draw_curve2)(g, pen, pts.as_ptr(), pts.len() as i32, tension);
+                if lightweight {
+                    (a.draw_lines)(g, pen, pts.as_ptr(), pts.len() as i32);
+                } else {
+                    (a.draw_curve2)(g, pen, pts.as_ptr(), pts.len() as i32, tension);
+                }
                 (a.delete_pen)(pen);
             }
 

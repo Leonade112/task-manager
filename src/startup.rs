@@ -6,16 +6,18 @@ use std::ptr::{null, null_mut};
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FALSE};
 use windows_sys::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_32KEY,
-    REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_SET_VALUE,
+    KEY_WOW64_32KEY, REG_BINARY, REG_DWORD, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 use windows_sys::Win32::System::Services::{
     ChangeServiceConfigW, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
     SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
 };
 
+use crate::i18n::Lang;
 use crate::tags::is_core_service;
+use crate::theme::{ThemePreference, UiPerfMode};
 use crate::win_api::{current_system_filetime_u64, to_wide, SafeScHandle};
 
 /// 自启项来源类型（支持写入 StartupApproved 或服务改为手动，100% 安全可逆）
@@ -35,6 +37,26 @@ pub struct StartupMatch {
     pub kind: StartupKind,
     pub entry_name: String,
     pub source_label: String,
+}
+
+impl StartupMatch {
+    pub fn localized_source(&self, lang: Lang) -> String {
+        match lang {
+            Lang::ZhCn => self.source_label.clone(),
+            Lang::EnUs => match &self.kind {
+                StartupKind::HkcuRun => format!("HKCU\\Run ({})", self.entry_name),
+                StartupKind::HklmRun => format!("HKLM\\Run ({})", self.entry_name),
+                StartupKind::HklmRunWow6432 => format!("HKLM\\Run32 ({})", self.entry_name),
+                StartupKind::HkcuStartupFolder => {
+                    format!("User Startup Folder ({})", self.entry_name)
+                }
+                StartupKind::CommonStartupFolder => {
+                    format!("Common Startup Folder ({})", self.entry_name)
+                }
+                StartupKind::AutoService(svc) => format!("Windows Auto Service ({svc})"),
+            },
+        }
+    }
 }
 
 struct RawStartupEntry {
@@ -173,59 +195,85 @@ impl StartupIndex {
 /// 安全可逆地禁用指定开机自启项：
 /// - 注册表 Run / 启动文件夹：向 StartupApproved 写入 [0x03,0,0,0] + 8 字节当前 FILETIME（可在系统任务管理器一键恢复）
 /// - 自启服务：通过 ChangeServiceConfigW 改为 SERVICE_DEMAND_START（手动启动）
-pub fn disable_startup_entry(m: &StartupMatch) -> Result<String, String> {
+pub fn disable_startup_entry(m: &StartupMatch, lang: Lang) -> Result<String, String> {
     match &m.kind {
         StartupKind::HkcuRun => {
             write_startup_approved(
                 HKEY_CURRENT_USER,
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
                 &m.entry_name,
+                lang,
             )?;
-            Ok(format!("已可逆禁用自启项 [{}]（写入 HKCU StartupApproved\\Run）", m.entry_name))
+            Ok(match lang {
+                Lang::ZhCn => format!("已可逆禁用自启项 [{}]（写入 HKCU StartupApproved\\Run）", m.entry_name),
+                Lang::EnUs => format!("Disabled startup item [{}] (HKCU StartupApproved\\Run)", m.entry_name),
+            })
         }
         StartupKind::HklmRun => {
             write_startup_approved(
                 HKEY_LOCAL_MACHINE,
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
                 &m.entry_name,
+                lang,
             )?;
-            Ok(format!("已可逆禁用自启项 [{}]（写入 HKLM StartupApproved\\Run）", m.entry_name))
+            Ok(match lang {
+                Lang::ZhCn => format!("已可逆禁用自启项 [{}]（写入 HKLM StartupApproved\\Run）", m.entry_name),
+                Lang::EnUs => format!("Disabled startup item [{}] (HKLM StartupApproved\\Run)", m.entry_name),
+            })
         }
         StartupKind::HklmRunWow6432 => {
             write_startup_approved(
                 HKEY_LOCAL_MACHINE,
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run32",
                 &m.entry_name,
+                lang,
             )?;
-            Ok(format!("已可逆禁用 32 位自启项 [{}]（写入 HKLM StartupApproved\\Run32）", m.entry_name))
+            Ok(match lang {
+                Lang::ZhCn => format!("已可逆禁用 32 位自启项 [{}]（写入 HKLM StartupApproved\\Run32）", m.entry_name),
+                Lang::EnUs => format!("Disabled 32-bit startup item [{}] (HKLM StartupApproved\\Run32)", m.entry_name),
+            })
         }
         StartupKind::HkcuStartupFolder => {
             write_startup_approved(
                 HKEY_CURRENT_USER,
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
                 &m.entry_name,
+                lang,
             )?;
-            Ok(format!("已可逆禁用启动文件夹项 [{}]", m.entry_name))
+            Ok(match lang {
+                Lang::ZhCn => format!("已可逆禁用启动文件夹项 [{}]", m.entry_name),
+                Lang::EnUs => format!("Disabled startup folder item [{}]", m.entry_name),
+            })
         }
         StartupKind::CommonStartupFolder => {
             write_startup_approved(
                 HKEY_LOCAL_MACHINE,
                 "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\StartupFolder",
                 &m.entry_name,
+                lang,
             )?;
-            Ok(format!("已可逆禁用公用启动文件夹项 [{}]", m.entry_name))
+            Ok(match lang {
+                Lang::ZhCn => format!("已可逆禁用公用启动文件夹项 [{}]", m.entry_name),
+                Lang::EnUs => format!("Disabled common startup folder item [{}]", m.entry_name),
+            })
         }
         StartupKind::AutoService(svc_name) => {
             if is_core_service(svc_name) {
-                return Err("系统核心服务禁止修改启动类型".to_owned());
+                return Err(match lang {
+                    Lang::ZhCn => "系统核心服务禁止修改启动类型".to_owned(),
+                    Lang::EnUs => "Cannot change startup type of a core system service".to_owned(),
+                });
             }
-            set_service_manual_start(svc_name)?;
-            Ok(format!("已将服务 [{}] 启动类型改为“手动”（可随时恢复）", svc_name))
+            set_service_manual_start(svc_name, lang)?;
+            Ok(match lang {
+                Lang::ZhCn => format!("已将服务 [{}] 启动类型改为“手动”（可随时恢复）", svc_name),
+                Lang::EnUs => format!("Set service [{}] startup type to Manual", svc_name),
+            })
         }
     }
 }
 
-fn write_startup_approved(root: HKEY, subkey: &str, value_name: &str) -> Result<(), String> {
+fn write_startup_approved(root: HKEY, subkey: &str, value_name: &str, lang: Lang) -> Result<(), String> {
     let wide_sub = to_wide(subkey);
     let mut hkey: HKEY = null_mut();
     let status = unsafe {
@@ -242,7 +290,10 @@ fn write_startup_approved(root: HKEY, subkey: &str, value_name: &str) -> Result<
         )
     };
     if status != ERROR_SUCCESS || hkey.is_null() {
-        return Err(format!("打开 StartupApproved 键失败（错误码 {status}）"));
+        return Err(match lang {
+            Lang::ZhCn => format!("打开 StartupApproved 键失败（错误码 {status}）"),
+            Lang::EnUs => format!("Failed to open StartupApproved key (error {status})"),
+        });
     }
 
     let ft = current_system_filetime_u64();
@@ -266,18 +317,27 @@ fn write_startup_approved(root: HKEY, subkey: &str, value_name: &str) -> Result<
     if set_res == ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(format!("写入 StartupApproved 禁用标记失败（错误码 {set_res}）"))
+        Err(match lang {
+            Lang::ZhCn => format!("写入 StartupApproved 禁用标记失败（错误码 {set_res}）"),
+            Lang::EnUs => format!("Failed to write StartupApproved flag (error {set_res})"),
+        })
     }
 }
 
-fn set_service_manual_start(service_name: &str) -> Result<(), String> {
+fn set_service_manual_start(service_name: &str, lang: Lang) -> Result<(), String> {
     let scm = SafeScHandle::new(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })
-        .ok_or_else(|| format!("打开服务管理器失败（错误码 {}）", unsafe { GetLastError() }))?;
+        .ok_or_else(|| match lang {
+            Lang::ZhCn => format!("打开服务管理器失败（错误码 {}）", unsafe { GetLastError() }),
+            Lang::EnUs => format!("Failed to open SCM (error {})", unsafe { GetLastError() }),
+        })?;
     let wide_svc = to_wide(service_name);
     let svc = SafeScHandle::new(unsafe {
         OpenServiceW(scm.as_raw(), wide_svc.as_ptr(), SERVICE_CHANGE_CONFIG)
     })
-    .ok_or_else(|| format!("打开服务 {} 失败（错误码 {}）", service_name, unsafe { GetLastError() }))?;
+    .ok_or_else(|| match lang {
+        Lang::ZhCn => format!("打开服务 {} 失败（错误码 {}）", service_name, unsafe { GetLastError() }),
+        Lang::EnUs => format!("Failed to open service {} (error {})", service_name, unsafe { GetLastError() }),
+    })?;
 
     let ok = unsafe {
         ChangeServiceConfigW(
@@ -297,7 +357,10 @@ fn set_service_manual_start(service_name: &str) -> Result<(), String> {
     if ok != FALSE {
         Ok(())
     } else {
-        Err(format!("修改服务启动类型失败（错误码 {}）", unsafe { GetLastError() }))
+        Err(match lang {
+            Lang::ZhCn => format!("修改服务启动类型失败（错误码 {}）", unsafe { GetLastError() }),
+            Lang::EnUs => format!("Failed to update service startup type (error {})", unsafe { GetLastError() }),
+        })
     }
 }
 
@@ -510,38 +573,215 @@ fn extract_exe_from_command(cmd: &str) -> (String, String) {
 // 轻量纯文本持久化自动效率规则（smart-task-manager.cfg，手写逐行解析，零 serde）
 // ============================================================================
 
+/// 性能历史回溯保留策略（持久化保存为 history_retention=session|1d|7d|30d）
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HistoryRetention {
+    #[default]
+    Session,
+    Days1,
+    Days7,
+    Days30,
+}
+
+impl HistoryRetention {
+    pub fn from_cfg_str(s: &str) -> Self {
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("1d") {
+            Self::Days1
+        } else if t.eq_ignore_ascii_case("7d") {
+            Self::Days7
+        } else if t.eq_ignore_ascii_case("30d") {
+            Self::Days30
+        } else {
+            Self::Session
+        }
+    }
+
+    #[inline]
+    pub fn as_cfg_str(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Days1 => "1d",
+            Self::Days7 => "7d",
+            Self::Days30 => "30d",
+        }
+    }
+}
+
 pub struct AutoEcoRules {
     path: PathBuf,
     names: HashSet<String>,
+    lang: Lang,
+    theme_pref: ThemePreference,
+    ui_mode: UiPerfMode,
+    close_to_tray: bool,
+    refresh_ms: u32,
+    history_retention: HistoryRetention,
 }
 
 impl AutoEcoRules {
     pub fn load() -> Self {
         let path = resolve_cfg_path();
         let mut names = HashSet::new();
+        let mut lang = Lang::ZhCn;
+        let mut theme_pref = ThemePreference::System;
+        let mut ui_mode = UiPerfMode::Rich;
+        let mut close_to_tray = false;
+        let mut refresh_ms: u32 = 2000;
+        let mut history_retention = HistoryRetention::Session;
         if let Ok(content) = fs::read_to_string(&path) {
             for line in content.lines() {
                 let t = line.trim();
                 if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
                     continue;
                 }
+                if let Some((k, v)) = t.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if key.eq_ignore_ascii_case("lang") {
+                        lang = Lang::from_cfg_str(val);
+                    } else if key.eq_ignore_ascii_case("theme") {
+                        theme_pref = ThemePreference::from_cfg_str(val);
+                    } else if key.eq_ignore_ascii_case("ui_mode") {
+                        ui_mode = UiPerfMode::from_cfg_str(val);
+                    } else if key.eq_ignore_ascii_case("close_to_tray") {
+                        close_to_tray = val.eq_ignore_ascii_case("true") || val == "1";
+                    } else if key.eq_ignore_ascii_case("refresh_ms") {
+                        if let Ok(ms) = val.parse::<u32>() {
+                            if matches!(ms, 1000 | 2000 | 5000) {
+                                refresh_ms = ms;
+                            }
+                        }
+                    } else if key.eq_ignore_ascii_case("history_retention") {
+                        history_retention = HistoryRetention::from_cfg_str(val);
+                    }
+                    continue;
+                }
                 names.insert(t.to_ascii_lowercase());
             }
         }
-        Self { path, names }
+        Self {
+            path,
+            names,
+            lang,
+            theme_pref,
+            ui_mode,
+            close_to_tray,
+            refresh_ms,
+            history_retention,
+        }
     }
 
     pub fn save(&self) -> Result<(), String> {
         let mut sorted: Vec<&str> = self.names.iter().map(String::as_str).collect();
         sorted.sort_unstable();
         let mut buf = String::from(
-            "# 极简智能任务管理器 - 持久化自动效率模式规则（每行一个进程名，不区分大小写）\r\n",
+            "# ClearPulse config (lang=zh|en, theme=light|midnight|system, ui_mode=rich|lightweight, close_to_tray=true|false, refresh_ms=1000|2000|5000, history_retention=session|1d|7d|30d, and auto-eco exe names)\r\n",
         );
+        buf.push_str(&format!("lang={}\r\n", self.lang.as_cfg_str()));
+        buf.push_str(&format!("theme={}\r\n", self.theme_pref.as_cfg_str()));
+        buf.push_str(&format!("ui_mode={}\r\n", self.ui_mode.as_cfg_str()));
+        buf.push_str(&format!("close_to_tray={}\r\n", self.close_to_tray));
+        buf.push_str(&format!("refresh_ms={}\r\n", self.refresh_ms));
+        buf.push_str(&format!(
+            "history_retention={}\r\n",
+            self.history_retention.as_cfg_str()
+        ));
         for name in sorted {
             buf.push_str(name);
             buf.push_str("\r\n");
         }
-        fs::write(&self.path, buf).map_err(|e| format!("保存规则文件失败: {e}"))
+        fs::write(&self.path, buf).map_err(|e| match self.lang {
+            Lang::ZhCn => format!("保存配置文件失败: {e}"),
+            Lang::EnUs => format!("Failed to save config file: {e}"),
+        })
+    }
+
+    #[inline]
+    pub fn cfg_path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    #[inline]
+    pub fn lang(&self) -> Lang {
+        self.lang
+    }
+
+    #[inline]
+    pub fn theme_pref(&self) -> ThemePreference {
+        self.theme_pref
+    }
+
+    #[inline]
+    pub fn ui_mode(&self) -> UiPerfMode {
+        self.ui_mode
+    }
+
+    #[inline]
+    pub fn close_to_tray(&self) -> bool {
+        self.close_to_tray
+    }
+
+    #[inline]
+    pub fn refresh_ms(&self) -> u32 {
+        self.refresh_ms
+    }
+
+    #[inline]
+    pub fn history_retention(&self) -> HistoryRetention {
+        self.history_retention
+    }
+
+    pub fn set_lang(&mut self, lang: Lang) -> Result<(), String> {
+        if self.lang != lang {
+            self.lang = lang;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_theme_pref(&mut self, pref: ThemePreference) -> Result<(), String> {
+        if self.theme_pref != pref {
+            self.theme_pref = pref;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_ui_mode(&mut self, mode: UiPerfMode) -> Result<(), String> {
+        if self.ui_mode != mode {
+            self.ui_mode = mode;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_close_to_tray(&mut self, enabled: bool) -> Result<(), String> {
+        if self.close_to_tray != enabled {
+            self.close_to_tray = enabled;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_refresh_ms(&mut self, ms: u32) -> Result<(), String> {
+        let clamped = match ms {
+            1000 | 2000 | 5000 => ms,
+            _ => 2000,
+        };
+        if self.refresh_ms != clamped {
+            self.refresh_ms = clamped;
+            self.save()?;
+        }
+        Ok(())
+    }
+
+    pub fn set_history_retention(&mut self, r: HistoryRetention) -> Result<(), String> {
+        if self.history_retention != r {
+            self.history_retention = r;
+            self.save()?;
+        }
+        Ok(())
     }
 
     #[inline]
@@ -553,7 +793,10 @@ impl AutoEcoRules {
     pub fn toggle(&mut self, proc_name: &str) -> Result<bool, String> {
         let key = proc_name.trim().to_ascii_lowercase();
         if key.is_empty() {
-            return Err("无效进程名".to_owned());
+            return Err(match self.lang {
+                Lang::ZhCn => "无效进程名".to_owned(),
+                Lang::EnUs => "Invalid process name".to_owned(),
+            });
         }
         let added = if self.names.contains(&key) {
             self.names.remove(&key);
@@ -578,4 +821,94 @@ fn resolve_cfg_path() -> PathBuf {
         }
     }
     PathBuf::from("smart-task-manager.cfg")
+}
+
+/// 查询“清脉 ClearPulse”自身是否启用了当前用户开机自启（HKCU\...\Run\ClearPulse）
+pub fn is_self_autostart_enabled() -> bool {
+    let run_sub = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut hkey: HKEY = null_mut();
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, run_sub.as_ptr(), 0, KEY_READ, &mut hkey) }
+        != ERROR_SUCCESS
+        || hkey.is_null()
+    {
+        return false;
+    }
+    let mut len: u32 = 0;
+    let mut ty: u32 = 0;
+    let ok = unsafe {
+        RegQueryValueExW(hkey, w!("ClearPulse"), null(), &mut ty, null_mut(), &mut len)
+    };
+    unsafe { RegCloseKey(hkey) };
+    ok == ERROR_SUCCESS && len >= 2 && !is_disabled_in_approved(
+        HKEY_CURRENT_USER,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run",
+        "ClearPulse",
+    )
+}
+
+/// 开启或关闭当前用户开机自启（HKCU\...\Run\ClearPulse，100% 可逆）
+pub fn set_self_autostart(enabled: bool, lang: Lang) -> Result<(), String> {
+    let run_sub = to_wide("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Run");
+    let mut hkey: HKEY = null_mut();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            run_sub.as_ptr(),
+            0,
+            null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_SET_VALUE | KEY_READ,
+            null(),
+            &mut hkey,
+            null_mut(),
+        )
+    };
+    if status != ERROR_SUCCESS || hkey.is_null() {
+        return Err(match lang {
+            Lang::ZhCn => format!("打开自启注册表失败 (错误码 {status})"),
+            Lang::EnUs => format!("Failed to open Run key (code {status})"),
+        });
+    }
+
+    let res = if enabled {
+        let exe = std::env::current_exe()
+            .map(|p| format!("\"{}\"", p.display()))
+            .unwrap_or_default();
+        if exe.is_empty() {
+            unsafe { RegCloseKey(hkey) };
+            return Err("Missing exe path".to_owned());
+        }
+        let wexe = to_wide(&exe);
+        let bytes_len = (wexe.len() * 2) as u32;
+        let wr = unsafe {
+            RegSetValueExW(
+                hkey,
+                w!("ClearPulse"),
+                0,
+                REG_SZ,
+                wexe.as_ptr() as *const u8,
+                bytes_len,
+            )
+        };
+        if wr == ERROR_SUCCESS {
+            Ok(())
+        } else {
+            Err(match lang {
+                Lang::ZhCn => format!("写入自启注册表失败 (错误码 {wr})"),
+                Lang::EnUs => format!("Failed to write Run value (code {wr})"),
+            })
+        }
+    } else {
+        let dr = unsafe { RegDeleteValueW(hkey, w!("ClearPulse")) };
+        if dr == ERROR_SUCCESS || dr == 2 {
+            Ok(())
+        } else {
+            Err(match lang {
+                Lang::ZhCn => format!("移除自启注册表失败 (错误码 {dr})"),
+                Lang::EnUs => format!("Failed to delete Run value (code {dr})"),
+            })
+        }
+    };
+    unsafe { RegCloseKey(hkey) };
+    res
 }

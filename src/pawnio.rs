@@ -6,13 +6,16 @@ use std::ptr::{null, null_mut};
 use std::time::Instant;
 
 use windows_sys::core::{s, w, PCSTR};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HANDLE, HMODULE};
+use windows_sys::Win32::Foundation::{FreeLibrary, ERROR_SUCCESS, HANDLE, HMODULE, HWND};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
     REG_EXPAND_SZ, REG_SZ,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+use crate::i18n::Lang;
 use crate::win_api::to_wide;
 
 /// 当前 CPU 架构对应的 PawnIO 官方签名模块类型
@@ -32,11 +35,14 @@ impl CpuTempKind {
         }
     }
 
-    pub fn cpu_label(self) -> &'static str {
+    pub fn cpu_label(self, lang: Lang) -> &'static str {
         match self {
             Self::AmdFamily17 => "AMD Ryzen (Family 17h–1Ah)",
             Self::IntelMsr => "Intel Core",
-            Self::Unsupported => "未识别/暂不支持的 CPU 架构",
+            Self::Unsupported => match lang {
+                Lang::ZhCn => "未识别/暂不支持的 CPU 架构",
+                Lang::EnUs => "Unsupported / unrecognized CPU architecture",
+            },
         }
     }
 }
@@ -516,39 +522,245 @@ pub fn preferred_module_directory() -> PathBuf {
     PathBuf::from(".")
 }
 
+/// 设置页实时检测用的 PawnIO 诊断结果（驱动安装状态 + CPU 签名模块就绪状态）
+#[derive(Clone, Debug)]
+pub struct PawnIoDiagInfo {
+    pub cpu_kind: CpuTempKind,
+    pub driver_installed: bool,
+    pub module_ready: bool,
+    pub module_path: Option<PathBuf>,
+    pub target_dir: PathBuf,
+}
+
+/// 探测 PawnIO 驱动与当前 CPU 对应 `.bin` 签名模块是否就绪（不长期占用模块句柄）
+pub fn probe_pawnio_diag() -> PawnIoDiagInfo {
+    let cpu_kind = detect_cpu_temp_kind();
+    let install_dir = query_pawnio_install_dir();
+    let driver_installed = {
+        let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+        if let Some(dir) = exe_dir() {
+            candidates.push(dir.join("PawnIOLib.dll"));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\PawnIO\PawnIOLib.dll"));
+        if let Some(ref idir) = install_dir {
+            candidates.push(idir.join("PawnIOLib.dll"));
+        }
+        if candidates.iter().any(|p| p.is_file()) {
+            true
+        } else {
+            let h = unsafe { LoadLibraryW(w!("PawnIOLib.dll")) };
+            if !h.is_null() {
+                unsafe { FreeLibrary(h) };
+                true
+            } else {
+                false
+            }
+        }
+    };
+    let module_path = if cpu_kind == CpuTempKind::Unsupported {
+        None
+    } else {
+        find_module_bin(cpu_kind.module_filename(), install_dir.as_deref())
+    };
+    let module_ready = module_path.is_some();
+    let target_dir = preferred_module_directory();
+    PawnIoDiagInfo {
+        cpu_kind,
+        driver_installed,
+        module_ready,
+        module_path,
+        target_dir,
+    }
+}
+
+/// 启动终端执行 `winget install namazso.PawnIO` 安装 WHQL 签名驱动（失败时给出官网备选提示）
+pub fn launch_winget_install_pawnio(owner: HWND, lang: Lang) -> bool {
+    let script = match lang {
+        Lang::ZhCn => concat!(
+            "Write-Host '=== ClearPulse (清脉) — PawnIO 驱动一键安装助手 ===' -ForegroundColor Cyan;",
+            "Write-Host '正在调用 winget 安装微软 WHQL 签名驱动 namazso.PawnIO ...';",
+            "winget install --id namazso.PawnIO -e --accept-package-agreements --accept-source-agreements;",
+            "if ($LASTEXITCODE -eq 0) {",
+            "  Write-Host '[成功] PawnIO 驱动已安装！请返回 ClearPulse 点击“重新检测传感器”。' -ForegroundColor Green",
+            "} else {",
+            "  Write-Host '[失败] winget 安装未成功，请访问官网手动下载安装：https://pawnio.eu 或 https://github.com/namazso/PawnIO/releases' -ForegroundColor Yellow",
+            "}"
+        ),
+        Lang::EnUs => concat!(
+            "Write-Host '=== ClearPulse — PawnIO Driver Installer ===' -ForegroundColor Cyan;",
+            "Write-Host 'Running winget install namazso.PawnIO ...';",
+            "winget install --id namazso.PawnIO -e --accept-package-agreements --accept-source-agreements;",
+            "if ($LASTEXITCODE -eq 0) {",
+            "  Write-Host '[Done] PawnIO installed! Return to ClearPulse and click Re-detect Sensors.' -ForegroundColor Green",
+            "} else {",
+            "  Write-Host '[Failed] winget did not succeed. Manual download: https://pawnio.eu or https://github.com/namazso/PawnIO/releases' -ForegroundColor Yellow",
+            "}"
+        ),
+    };
+    launch_powershell_visible(owner, script)
+}
+
+/// 启动 PowerShell 自动拉取 GitHub `namazso/PawnIO.Modules` 最新 Release 并部署 AMDFamily17.bin / IntelMSR.bin
+pub fn launch_download_pawnio_modules(owner: HWND, lang: Lang) -> bool {
+    let exe_mods = exe_dir()
+        .map(|d| d.join("modules"))
+        .unwrap_or_else(|| PathBuf::from("modules"));
+    let exe_mods_escaped = exe_mods.to_string_lossy().replace('\'', "''");
+    let prog_mods = query_pawnio_install_dir()
+        .map(|d| d.join("modules"))
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\PawnIO\modules"));
+    let prog_mods_escaped = prog_mods.to_string_lossy().replace('\'', "''");
+
+    let (title_msg, ok_msg, fail_msg) = match lang {
+        Lang::ZhCn => (
+            "正在查询 GitHub (namazso/PawnIO.Modules) 最新签名模块...",
+            "[成功] 已部署 AMDFamily17.bin / IntelMSR.bin！请返回 ClearPulse 点击“重新检测传感器”。",
+            "[网络受限或超时] 无法自动下载，正在为你打开浏览器 Releases 页面，请手动下载 .bin 放入目录：",
+        ),
+        Lang::EnUs => (
+            "Querying latest GitHub release (namazso/PawnIO.Modules)...",
+            "[Done] Deployed AMDFamily17.bin / IntelMSR.bin! Return to ClearPulse and click Re-detect Sensors.",
+            "[Network error / timeout] Could not auto-download. Opening GitHub Releases in your browser:",
+        ),
+    };
+
+    let script = format!(
+        "$ProgressPreference='SilentlyContinue';\
+         $ErrorActionPreference='Stop';\
+         Write-Host '{title_msg}' -ForegroundColor Cyan;\
+         $dst1='{exe_mods_escaped}';\
+         $dst2='{prog_mods_escaped}';\
+         New-Item -ItemType Directory -Force -Path $dst1 | Out-Null;\
+         try {{\
+           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12;\
+           $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/namazso/PawnIO.Modules/releases/latest' -Headers @{{'User-Agent'='ClearPulse'}} -TimeoutSec 15;\
+           $zipAsset = $rel.assets | Where-Object {{ $_.name -match '\\.zip$' }} | Select-Object -First 1;\
+           if ($zipAsset) {{\
+             $zipPath = Join-Path $env:TEMP 'PawnIO.Modules.zip';\
+             $extDir = Join-Path $env:TEMP 'PawnIO.Modules.Extract';\
+             if (Test-Path $extDir) {{ Remove-Item $extDir -Recurse -Force }};\
+             Write-Host ('Downloading ' + $zipAsset.browser_download_url);\
+             Invoke-WebRequest -Uri $zipAsset.browser_download_url -OutFile $zipPath -TimeoutSec 30;\
+             Expand-Archive -Path $zipPath -DestinationPath $extDir -Force;\
+             $bins = Get-ChildItem -Path $extDir -Recurse -File | Where-Object {{ $_.Name -in @('AMDFamily17.bin','IntelMSR.bin') }};\
+             foreach ($b in $bins) {{\
+               Copy-Item $b.FullName (Join-Path $dst1 $b.Name) -Force;\
+               if (Test-Path (Split-Path $dst2 -Parent)) {{ New-Item -ItemType Directory -Force -Path $dst2 | Out-Null; Copy-Item $b.FullName (Join-Path $dst2 $b.Name) -Force }}\
+               Write-Host ('Deployed: ' + $b.Name + ' -> ' + $dst1);\
+             }}\
+           }} else {{\
+             $binAssets = $rel.assets | Where-Object {{ $_.name -in @('AMDFamily17.bin','IntelMSR.bin') }};\
+             if (-not $binAssets) {{ throw 'No module asset found' }}\
+             foreach ($a in $binAssets) {{\
+               $out1 = Join-Path $dst1 $a.name;\
+               Invoke-WebRequest -Uri $a.browser_download_url -OutFile $out1 -TimeoutSec 25;\
+               if (Test-Path (Split-Path $dst2 -Parent)) {{ New-Item -ItemType Directory -Force -Path $dst2 | Out-Null; Copy-Item $out1 (Join-Path $dst2 $a.name) -Force }}\
+               Write-Host ('Downloaded: ' + $a.name);\
+             }}\
+           }}\
+           Write-Host '{ok_msg}' -ForegroundColor Green;\
+         }} catch {{\
+           Write-Host ('{fail_msg} ' + $dst1) -ForegroundColor Yellow;\
+           Write-Host $_.Exception.Message -ForegroundColor Red;\
+           Start-Process 'https://github.com/namazso/PawnIO.Modules/releases';\
+         }}"
+    );
+    launch_powershell_visible(owner, &script)
+}
+
+fn launch_powershell_visible(owner: HWND, command: &str) -> bool {
+    let args = format!("-NoExit -ExecutionPolicy Bypass -Command \"{command}\"");
+    let wide_verb = to_wide("open");
+    let wide_exe = to_wide("powershell.exe");
+    let wide_args = to_wide(&args);
+    let h = unsafe {
+        ShellExecuteW(
+            owner,
+            wide_verb.as_ptr(),
+            wide_exe.as_ptr(),
+            wide_args.as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    (h as usize) > 32
+}
+
 /// 生成面向当前 CPU 架构的清晰 PawnIO 启用指引文案（供用户点击 CPU 卡片温度提示时弹出）
-pub fn format_pawnio_setup_guide(status: PawnIoStatus) -> String {
+pub fn format_pawnio_setup_guide(status: PawnIoStatus, lang: Lang) -> String {
     let cpu_kind = detect_cpu_temp_kind();
     let module_name = cpu_kind.module_filename();
     let target_dir = preferred_module_directory();
-    let status_line = match status {
-        PawnIoStatus::DriverNotInstalled => "当前状态：未检测到 PawnIO 驱动（PawnIOLib.dll）",
-        PawnIoStatus::ModuleMissing => {
-            "当前状态：已检测到 PawnIO 驱动，但缺少当前 CPU 对应的签名模块文件"
+    match lang {
+        Lang::ZhCn => {
+            let status_line = match status {
+                PawnIoStatus::DriverNotInstalled => {
+                    "当前状态：未检测到 PawnIO 驱动（PawnIOLib.dll）"
+                }
+                PawnIoStatus::ModuleMissing => {
+                    "当前状态：已检测到 PawnIO 驱动，但缺少当前 CPU 对应的签名模块文件"
+                }
+                PawnIoStatus::OpenFailed => {
+                    "当前状态：PawnIO 驱动会话打开失败（可能服务未启动或被安全软件/反作弊拦截）"
+                }
+                PawnIoStatus::UnsupportedCpu => {
+                    "当前状态：当前 CPU 架构暂不支持标准 SMN/MSR 温度模块"
+                }
+                PawnIoStatus::Active => "当前状态：PawnIO 温度读取已正常启用",
+            };
+            format!(
+                "【启用真实 CPU 封装温度 — PawnIO 配置指引】\r\n\
+                当前识别 CPU：{}\r\n\
+                {}\r\n\r\n\
+                配置步骤（仅需 2 步，零捆绑驱动）：\r\n\
+                1. 在终端执行以下命令安装微软 WHQL 官方签名驱动：\r\n\
+                   winget install namazso.PawnIO\r\n\r\n\
+                2. 从 GitHub 仓库 namazso/PawnIO.Modules 下载对应官方签名模块：\r\n\
+                   → {}\r\n\
+                   将其拖入目录：{}\r\n\
+                   （可直接在性能页 CPU 卡片点“打开目录”快速定位，放入后点击顶部“刷新”图标即刻生效。）\r\n\r\n\
+                温馨提示：如遇部分强内核反作弊游戏冲突，可随时通过服务管理器停用或卸载 PawnIO。\r\n\r\n\
+                是否立即将安装命令 `winget install namazso.PawnIO` 复制到剪贴板？",
+                cpu_kind.cpu_label(lang),
+                status_line,
+                module_name,
+                target_dir.display()
+            )
         }
-        PawnIoStatus::OpenFailed => {
-            "当前状态：PawnIO 驱动会话打开失败（可能服务未启动或被安全软件/反作弊拦截）"
+        Lang::EnUs => {
+            let status_line = match status {
+                PawnIoStatus::DriverNotInstalled => {
+                    "Status: PawnIO driver (PawnIOLib.dll) not detected"
+                }
+                PawnIoStatus::ModuleMissing => {
+                    "Status: PawnIO detected, but the signed CPU module is missing"
+                }
+                PawnIoStatus::OpenFailed => {
+                    "Status: Failed to open PawnIO session (service stopped or blocked by anti-cheat)"
+                }
+                PawnIoStatus::UnsupportedCpu => {
+                    "Status: Current CPU architecture does not support SMN/MSR thermal module"
+                }
+                PawnIoStatus::Active => "Status: PawnIO thermal telemetry is active",
+            };
+            format!(
+                "[Enable Real CPU Package Temp — PawnIO Setup]\r\n\
+                Detected CPU: {}\r\n\
+                {}\r\n\r\n\
+                2-step optional setup (zero bundled kernel driver):\r\n\
+                1. Install the WHQL-signed PawnIO driver via terminal:\r\n\
+                   winget install namazso.PawnIO\r\n\r\n\
+                2. Download the signed module from namazso/PawnIO.Modules on GitHub:\r\n\
+                   → {}\r\n\
+                   Place it in: {}\r\n\
+                   (Click \"Open Dir\" on the CPU card to locate the folder, then click Refresh.)\r\n\r\n\
+                Note: If a kernel-level anti-cheat conflicts with PawnIO, stop or uninstall the PawnIO service anytime.\r\n\r\n\
+                Copy `winget install namazso.PawnIO` to the clipboard now?",
+                cpu_kind.cpu_label(lang),
+                status_line,
+                module_name,
+                target_dir.display()
+            )
         }
-        PawnIoStatus::UnsupportedCpu => "当前状态：当前 CPU 架构暂不支持标准 SMN/MSR 温度模块",
-        PawnIoStatus::Active => "当前状态：PawnIO 温度读取已正常启用",
-    };
-
-    format!(
-        "【启用真实 CPU 封装温度 — PawnIO 配置指引】\r\n\
-        当前识别 CPU：{}\r\n\
-        {}\r\n\r\n\
-        配置步骤（仅需 2 步，零捆绑驱动）：\r\n\
-        1. 在终端执行以下命令安装微软 WHQL 官方签名驱动：\r\n\
-           winget install namazso.PawnIO\r\n\r\n\
-        2. 从 GitHub 仓库 namazso/PawnIO.Modules 下载对应官方签名模块：\r\n\
-           → {}\r\n\
-           将其拖入目录：{}\r\n\
-           （可直接在性能页 CPU 卡片点“打开目录”快速定位，放入后点击顶部“刷新”图标即刻生效。）\r\n\r\n\
-        温馨提示：如遇部分强内核反作弊游戏冲突，可随时通过服务管理器停用或卸载 PawnIO。\r\n\r\n\
-        是否立即将安装命令 `winget install namazso.PawnIO` 复制到剪贴板？",
-        cpu_kind.cpu_label(),
-        status_line,
-        module_name,
-        target_dir.display()
-    )
+    }
 }

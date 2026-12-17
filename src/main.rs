@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod actions;
+mod connections;
 mod hardware;
+mod i18n;
 mod pawnio;
 mod perf_ui;
 mod process;
 mod rules;
+mod settings_ui;
 mod startup;
 mod tags;
+mod theme;
 mod ui;
 mod win_api;
 
@@ -21,7 +25,7 @@ fn main() {
 
     #[cfg(debug_assertions)]
     println!(
-        "[SmartTaskManager] SeDebugPrivilege={debug_priv_enabled}, InitCommonControlsEx={_comctl_ok}"
+        "[ClearPulse] SeDebugPrivilege={debug_priv_enabled}, InitCommonControlsEx={_comctl_ok}"
     );
 
     ui::run_main_window(debug_priv_enabled);

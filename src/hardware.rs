@@ -16,9 +16,9 @@ use windows_sys::Win32::System::Registry::{
     REG_EXPAND_SZ, REG_SZ,
 };
 use windows_sys::Win32::System::SystemInformation::{
-    GetLogicalProcessorInformationEx, RelationAll, RelationCache, RelationProcessorCore,
-    RelationProcessorPackage, CACHE_RELATIONSHIP, PROCESSOR_RELATIONSHIP,
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+    GetLogicalProcessorInformationEx, GlobalMemoryStatusEx, RelationAll, RelationCache,
+    RelationProcessorCore, RelationProcessorPackage, CACHE_RELATIONSHIP, MEMORYSTATUSEX,
+    PROCESSOR_RELATIONSHIP, SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
 };
 
 use crate::pawnio::{PawnIoReader, PawnIoStatus};
@@ -72,6 +72,7 @@ struct CpuStaticSpecs {
 /// 硬件遥测采集器（全动态加载 powrprof/pdh/nvml/dxgi/gdi32-D3DKMT，零外部驱动、零静态链接依赖）
 pub struct HardwareMonitor {
     base_mhz: u32,
+    total_phys_bytes: u64,
     cpu_specs: CpuStaticSpecs,
     pdh: Option<PdhMonitor>,
     nvml: Option<NvmlMonitor>,
@@ -94,8 +95,17 @@ impl HardwareMonitor {
         let d3dkmt = D3dkmtApi::load();
         let pawnio = PawnIoReader::probe();
 
+        let mut mem_st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem_st.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let total_phys_bytes = if unsafe { GlobalMemoryStatusEx(&mut mem_st) } != 0 {
+            mem_st.ullTotalPhys
+        } else {
+            0
+        };
+
         Self {
             base_mhz,
+            total_phys_bytes,
             cpu_specs,
             pdh,
             nvml,
@@ -166,8 +176,20 @@ impl HardwareMonitor {
         let mut pdh_vram_used: u64 = 0;
         let mut raw_acpi_temp: Option<f32> = None;
 
+        let primary_luid = self
+            .dxgi_gpu
+            .as_ref()
+            .map(|d| (d.luid.HighPart, d.luid.LowPart));
+        let pre_vram_cap = self
+            .dxgi_gpu
+            .as_ref()
+            .map(|d| d.dedicated_vram_bytes)
+            .filter(|&v| v > 0)
+            .or_else(|| (self.total_phys_bytes > 0).then_some(self.total_phys_bytes))
+            .unwrap_or(64 * 1024 * 1024 * 1024);
+
         if let Some(pdh) = self.pdh.as_mut() {
-            let snap = pdh.sample();
+            let snap = pdh.sample(primary_luid, pre_vram_cap);
             if let Some(perf_pct) = snap.cpu_perf_pct {
                 if self.base_mhz > 0 && perf_pct > 1.0 && perf_pct < 500.0 {
                     out.cpu_freq_ghz = Some(((self.base_mhz as f64 * perf_pct) / 100_000.0) as f32);
@@ -242,6 +264,22 @@ impl HardwareMonitor {
                 out.gpu_vram_used_bytes = pdh_vram_used;
             }
         }
+
+        // 对单进程专用显存施加合理物理上限校验（杜绝 dwm.exe 等 WDDM 提交值虚高超出总显存/物理内存）
+        let final_vram_cap = if out.gpu_vram_total_bytes > 0 {
+            out.gpu_vram_total_bytes
+        } else if self.total_phys_bytes > 0 {
+            self.total_phys_bytes
+        } else {
+            64 * 1024 * 1024 * 1024
+        };
+        out.per_pid_gpu_vram.retain(|_, v| {
+            if *v > final_vram_cap {
+                false
+            } else {
+                *v > 0
+            }
+        });
 
         if out.gpu_name.is_empty() {
             out.gpu_name = "未检测到独立/集成显卡".to_owned();
@@ -576,7 +614,8 @@ impl PdhMonitor {
             let c_thermal = add_opt("\\Thermal Zone Information(*)\\Temperature");
             let c_gpu_util = add_opt("\\GPU Engine(*)\\Utilization Percentage");
             let c_gpu_vram = add_opt("\\GPU Adapter Memory(*)\\Dedicated Usage");
-            let c_gpu_proc_mem = add_opt("\\GPU Process Memory(*)\\Dedicated Usage");
+            // 仅统计 Local Usage（真实专用显存占用），避免 Dedicated/Total Committed 虚高累加
+            let c_gpu_proc_mem = add_opt("\\GPU Process Memory(*)\\Local Usage");
 
             // 首次预热采样（速率型计数器需要两次采样才能产出有效值）
             let primed = collect(query) == 0;
@@ -598,7 +637,7 @@ impl PdhMonitor {
         }
     }
 
-    fn sample(&mut self) -> PdhSample {
+    fn sample(&mut self, primary_luid: Option<(i32, u32)>, vram_cap_bytes: u64) -> PdhSample {
         let mut out = PdhSample {
             cpu_perf_pct: None,
             acpi_temp_c: None,
@@ -677,18 +716,34 @@ impl PdhMonitor {
             out.gpu_vram_used_bytes = max_vram;
         }
 
-        // 5. 单进程真实专用显存占用（按 pid_<PID>_ 聚合）
+        // 5. 单进程真实专用显存占用（仅统计 Local Usage，优先匹配主显卡 LUID 并校验合理上限）
         if !self.c_gpu_proc_mem.is_null() {
-            let mut by_pid: HashMap<u32, u64> = HashMap::new();
+            let mut primary_by_pid: HashMap<u32, u64> = HashMap::new();
+            let mut fallback_by_pid: HashMap<u32, u64> = HashMap::new();
+            let cap_f64 = vram_cap_bytes as f64;
             self.read_counter_array(self.c_gpu_proc_mem, |name_ptr, val| {
-                if val.is_finite() && val > 0.0 {
+                if val.is_finite() && val > 0.0 && val <= cap_f64 {
                     if let Some(pid) = parse_pdh_pid(name_ptr) {
-                        let e = by_pid.entry(pid).or_insert(0);
-                        *e = e.saturating_add(val as u64);
+                        let bytes = val as u64;
+                        let is_primary = match (primary_luid, parse_pdh_luid(name_ptr)) {
+                            (Some((ph, pl)), Some((ih, il))) => ph == ih && pl == il,
+                            _ => false,
+                        };
+                        if is_primary {
+                            let e = primary_by_pid.entry(pid).or_insert(0);
+                            *e = (*e).max(bytes);
+                        } else {
+                            let e = fallback_by_pid.entry(pid).or_insert(0);
+                            *e = (*e).max(bytes);
+                        }
                     }
                 }
             });
-            out.per_pid_gpu_vram = by_pid;
+            out.per_pid_gpu_vram = if !primary_by_pid.is_empty() {
+                primary_by_pid
+            } else {
+                fallback_by_pid
+            };
         }
 
         out
@@ -778,6 +833,30 @@ fn parse_pdh_pid(name_ptr: *const u16) -> Option<u32> {
         } else {
             None
         }
+    }
+}
+
+/// 解析 PDH GPU 实例名中的适配器 LUID（格式如 `pid_12345_luid_0x00000000_0x00012345_phys_0`）
+fn parse_pdh_luid(name_ptr: *const u16) -> Option<(i32, u32)> {
+    if name_ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    unsafe {
+        while len < 160 && *name_ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(name_ptr, len);
+        let s = String::from_utf16_lossy(slice);
+        let rest = s.split("_luid_").nth(1)?;
+        let mut parts = rest.split('_');
+        let hi_str = parts.next()?;
+        let lo_str = parts.next()?;
+        let hi_hex = hi_str.strip_prefix("0x").or_else(|| hi_str.strip_prefix("0X"))?;
+        let lo_hex = lo_str.strip_prefix("0x").or_else(|| lo_str.strip_prefix("0X"))?;
+        let hi = u32::from_str_radix(hi_hex, 16).ok()? as i32;
+        let lo = u32::from_str_radix(lo_hex, 16).ok()?;
+        Some((hi, lo))
     }
 }
 

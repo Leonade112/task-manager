@@ -1,4 +1,5 @@
-use crate::process::ProcessInfo;
+use crate::i18n::{Lang, EN, ZH};
+use crate::process::{localize_family_label, ProcessInfo};
 use crate::rules::{
     classify_browser, find_safe_process_rule, find_safe_service_rule, is_windows_defender_group,
     is_windows_defender_path, is_windows_dir_path, match_background_residue, BrowserRole,
@@ -68,17 +69,20 @@ pub enum StatusDotKind {
 pub struct StatusConclusion {
     pub dot: StatusDotKind,
     pub label: &'static str,
+    pub en_label: &'static str,
     pub muted_text: bool,
     pub sort_rank: u8,
 }
 
-/// 4 枚 Apple System Palette 预定义实心圆点配色（COLORREF）
-pub const STATUS_DOT_COLORS: [u32; 4] = [
-    rgb(0x34, 0xC7, 0x59), // Apple Green  #34C759
-    rgb(0xFF, 0x95, 0x00), // Apple Orange #FF9500
-    rgb(0x00, 0x7A, 0xFF), // Apple Blue   #007AFF
-    rgb(0xC7, 0xC7, 0xCC), // Apple Gray   #C7C7CC
-];
+impl StatusConclusion {
+    #[inline]
+    pub fn text(self, lang: Lang) -> &'static str {
+        match lang {
+            Lang::ZhCn => self.label,
+            Lang::EnUs => self.en_label,
+        }
+    }
+}
 
 /// 为单个进程计算唯一核心“状态与建议”结论（消除冗余彩框噪音）
 pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
@@ -86,7 +90,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_CORE_PROTECTED) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Gray,
-            label: "系统保护",
+            label: ZH.status_protected,
+            en_label: EN.status_protected,
             muted_text: true,
             sort_rank: 0,
         };
@@ -94,7 +99,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_BG_LEECH) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Green,
-            label: "建议清理 · 偷跑",
+            label: ZH.status_bg_leech,
+            en_label: EN.status_bg_leech,
             muted_text: false,
             sort_rank: 7,
         };
@@ -102,7 +108,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & (TAG_SAFE_KILL | TAG_SAFE_DISABLE)) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Green,
-            label: "建议清理",
+            label: ZH.status_cleanable,
+            en_label: EN.status_cleanable,
             muted_text: false,
             sort_rank: 6,
         };
@@ -110,7 +117,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_PURE_BACKGROUND) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Green,
-            label: "建议清理",
+            label: ZH.status_cleanable,
+            en_label: EN.status_cleanable,
             muted_text: false,
             sort_rank: 5,
         };
@@ -118,7 +126,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_ON_DEMAND_STOP) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Amber,
-            label: "可优化 / 按需",
+            label: ZH.status_on_demand,
+            en_label: EN.status_on_demand,
             muted_text: false,
             sort_rank: 4,
         };
@@ -126,7 +135,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_BROWSER_DORMANT_TAB) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Amber,
-            label: "可优化 · 休眠页",
+            label: ZH.status_dormant_tab,
+            en_label: EN.status_dormant_tab,
             muted_text: false,
             sort_rank: 4,
         };
@@ -134,7 +144,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_APP_CHILD) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Amber,
-            label: "可优化 · 子进程",
+            label: ZH.status_app_child,
+            en_label: EN.status_app_child,
             muted_text: false,
             sort_rank: 3,
         };
@@ -142,7 +153,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & (TAG_LONG_IDLE | TAG_BROWSER_BG | TAG_BROWSER_EXT)) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Amber,
-            label: "可优化 / 按需",
+            label: ZH.status_on_demand,
+            en_label: EN.status_on_demand,
             muted_text: false,
             sort_rank: 3,
         };
@@ -152,7 +164,8 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     {
         return StatusConclusion {
             dot: StatusDotKind::Blue,
-            label: "运行中",
+            label: ZH.status_running,
+            en_label: EN.status_running,
             muted_text: false,
             sort_rank: 2,
         };
@@ -160,14 +173,16 @@ pub fn resolve_process_conclusion(p: &ProcessInfo) -> StatusConclusion {
     if (t & TAG_SYSTEM) != 0 {
         return StatusConclusion {
             dot: StatusDotKind::Gray,
-            label: "系统组件",
+            label: ZH.status_system_svc,
+            en_label: EN.status_system_svc,
             muted_text: true,
             sort_rank: 1,
         };
     }
     StatusConclusion {
         dot: StatusDotKind::Gray,
-        label: "后台组件",
+        label: ZH.status_bg_component,
+        en_label: EN.status_bg_component,
         muted_text: true,
         sort_rank: 1,
     }
@@ -188,7 +203,8 @@ pub fn resolve_group_conclusion(
     if all_protected {
         return StatusConclusion {
             dot: StatusDotKind::Gray,
-            label: "系统保护",
+            label: ZH.status_protected,
+            en_label: EN.status_protected,
             muted_text: true,
             sort_rank: 0,
         };
@@ -196,7 +212,8 @@ pub fn resolve_group_conclusion(
     if is_mixed_system_host {
         return StatusConclusion {
             dot: StatusDotKind::Gray,
-            label: "系统服务宿主",
+            label: ZH.status_system_host,
+            en_label: EN.status_system_host,
             muted_text: true,
             sort_rank: 1,
         };
@@ -205,14 +222,16 @@ pub fn resolve_group_conclusion(
         if cleanable_count > 0 || dormant_tab_count > 0 {
             return StatusConclusion {
                 dot: StatusDotKind::Blue,
-                label: "运行中",
+                label: ZH.status_running,
+                en_label: EN.status_running,
                 muted_text: false,
                 sort_rank: 3,
             };
         }
         return StatusConclusion {
             dot: StatusDotKind::Blue,
-            label: "运行中",
+            label: ZH.status_running,
+            en_label: EN.status_running,
             muted_text: false,
             sort_rank: 2,
         };
@@ -220,7 +239,8 @@ pub fn resolve_group_conclusion(
     if has_bg_leech {
         return StatusConclusion {
             dot: StatusDotKind::Green,
-            label: "建议清理 · 偷跑",
+            label: ZH.status_bg_leech,
+            en_label: EN.status_bg_leech,
             muted_text: false,
             sort_rank: 7,
         };
@@ -228,7 +248,8 @@ pub fn resolve_group_conclusion(
     if cleanable_count > 0 {
         return StatusConclusion {
             dot: StatusDotKind::Green,
-            label: "建议清理",
+            label: ZH.status_cleanable,
+            en_label: EN.status_cleanable,
             muted_text: false,
             sort_rank: 6,
         };
@@ -236,14 +257,16 @@ pub fn resolve_group_conclusion(
     if on_demand_count > 0 {
         return StatusConclusion {
             dot: StatusDotKind::Amber,
-            label: "可优化 / 按需",
+            label: ZH.status_on_demand,
+            en_label: EN.status_on_demand,
             muted_text: false,
             sort_rank: 4,
         };
     }
     StatusConclusion {
         dot: StatusDotKind::Gray,
-        label: "后台组件",
+        label: ZH.status_bg_component,
+        en_label: EN.status_bg_component,
         muted_text: true,
         sort_rank: 1,
     }
@@ -342,7 +365,6 @@ pub fn apply_tags_all(procs: &mut [ProcessInfo]) {
 
 pub fn apply_tags(p: &mut ProcessInfo) {
     let mut tags: u32 = 0;
-    let mut hint = String::new();
 
     // 1. 安全红线：[核心保护]
     let hosts_core_service = p
@@ -364,8 +386,6 @@ pub fn apply_tags(p: &mut ProcessInfo) {
     }
 
     // 2. 基础分类：[系统进程] vs [应用进程]
-    // 严格校验路径：位于非 C:\Windows\ 目录的第三方可执行文件（即使以 Session 0 或 Windows 服务形式运行，如 YouTuCore.exe）
-    // 绝不误标为 [系统进程 / 系统组件]，一律归入 [应用进程]，再按同目录主窗口归类为“软件子进程”或“后台组件”
     let is_win_dir = is_windows_dir_path(&p.image_path);
     let is_third_party_path = !p.image_path.is_empty() && !is_win_dir;
     let is_system = p.pid == 0
@@ -387,56 +407,28 @@ pub fn apply_tags(p: &mut ProcessInfo) {
     let browser_info = classify_browser(&p.name, &p.command_line, p.has_visible_window);
     if let Some(b) = browser_info {
         match b.role {
-            BrowserRole::MainProcess => {
-                tags |= TAG_BROWSER_MAIN;
-                hint = b.description.to_owned();
-            }
-            BrowserRole::CoreEngine => {
-                tags |= TAG_BROWSER_ENGINE;
-                hint = format!("{} {}", b.kind.brand_name(), b.description);
-            }
+            BrowserRole::MainProcess => tags |= TAG_BROWSER_MAIN,
+            BrowserRole::CoreEngine => tags |= TAG_BROWSER_ENGINE,
             BrowserRole::WebTab => {
                 tags |= TAG_BROWSER_TAB;
                 if p.is_eco_qos && p.cpu_percent < 0.5 {
                     tags |= TAG_BROWSER_DORMANT_TAB;
-                    hint = "疑似休眠网页".to_owned();
-                } else {
-                    hint = "活跃网页".to_owned();
                 }
             }
-            BrowserRole::Extension => {
-                tags |= TAG_BROWSER_EXT;
-                hint = b.description.to_owned();
-            }
-            BrowserRole::UtilityProcess => {
-                tags |= TAG_BROWSER_BG;
-                hint = format!("{} {}", b.kind.brand_name(), b.description);
-            }
+            BrowserRole::Extension => tags |= TAG_BROWSER_EXT,
+            BrowserRole::UtilityProcess => tags |= TAG_BROWSER_BG,
             BrowserRole::BackgroundLeech => {
                 tags |= TAG_BROWSER_BG;
                 if !is_core {
                     tags |= TAG_SAFE_KILL | TAG_PURE_BACKGROUND;
                 }
-                hint = b.description.to_owned();
             }
             BrowserRole::WebView2 => {
                 tags |= TAG_BROWSER_BG;
-                let host_label = if !p.parent_friendly.is_empty() {
-                    p.parent_friendly.as_str()
-                } else if !p.parent_name.is_empty() {
-                    p.parent_name.as_str()
-                } else {
-                    "系统宿主"
-                };
-
                 if !p.family_window_owner.is_empty() {
                     tags |= TAG_APP_CHILD;
-                    hint = format!("由 [{}] 启动的{}", host_label, b.description);
-                } else {
-                    if !is_core {
-                        tags |= TAG_PURE_BACKGROUND;
-                    }
-                    hint = format!("由 [{}] 启动的{}（宿主无窗口）", host_label, b.description);
+                } else if !is_core {
+                    tags |= TAG_PURE_BACKGROUND;
                 }
             }
         }
@@ -446,14 +438,8 @@ pub fn apply_tags(p: &mut ProcessInfo) {
     if !is_core && !p.has_visible_window && browser_info.is_none() {
         if !p.family_window_owner.is_empty() {
             tags |= TAG_APP_CHILD;
-            if hint.is_empty() {
-                hint = format!("所属 [{}] 的软件子进程", p.family_window_owner);
-            }
         } else if (tags & TAG_APP) != 0 {
             tags |= TAG_PURE_BACKGROUND;
-            if !p.parent_friendly.is_empty() && hint.is_empty() && p.file_description.is_empty() {
-                hint = format!("由 [{}] 启动的后台进程", p.parent_friendly);
-            }
         }
     }
 
@@ -474,7 +460,6 @@ pub fn apply_tags(p: &mut ProcessInfo) {
                 .filter_map(|svc| find_safe_service_rule(&svc.service_name))
                 .collect();
             if matched_rules.len() == p.services.len() && !matched_rules.is_empty() {
-                // 若同一宿主内包含任意一个按需停用服务，则整体降级为 🟡 [按需停用]，绝不误导用户
                 let has_on_demand = matched_rules
                     .iter()
                     .any(|r| r.safety == StopSafety::OnDemand);
@@ -483,30 +468,15 @@ pub fn apply_tags(p: &mut ProcessInfo) {
                 } else {
                     TAG_SAFE_DISABLE
                 };
-                let first = matched_rules
-                    .iter()
-                    .find(|r| r.safety == StopSafety::OnDemand)
-                    .copied()
-                    .unwrap_or(matched_rules[0]);
-                hint = if matched_rules.len() == 1 {
-                    format!("{} — {}", first.cn_name, first.impact)
-                } else {
-                    let names: Vec<&str> = matched_rules.iter().map(|r| r.cn_name).collect();
-                    format!("{}（{}）", names.join(" / "), first.impact)
-                };
             }
         } else if let Some(rule) = find_safe_process_rule(&p.name) {
             tags |= match rule.safety {
                 StopSafety::SafeToDisable => TAG_SAFE_DISABLE,
                 StopSafety::OnDemand => TAG_ON_DEMAND_STOP,
             };
-            if browser_info.is_none() {
-                hint = format!("{} — {}", rule.cn_name, rule.impact);
-            }
         } else if !p.has_visible_window && (tags & TAG_APP_CHILD) == 0 && browser_info.is_none() {
-            if let Some(residue_hint) = match_background_residue(&p.name, &p.image_path) {
+            if match_background_residue(&p.name, &p.image_path).is_some() {
                 tags |= TAG_SAFE_KILL | TAG_PURE_BACKGROUND;
-                hint = residue_hint.to_owned();
             }
         }
     }
@@ -524,24 +494,179 @@ pub fn apply_tags(p: &mut ProcessInfo) {
     // 9. [后台偷跑] 雷达
     if !is_core && p.is_bg_leech {
         tags |= TAG_BG_LEECH;
-        if hint.is_empty() {
-            hint = "无窗口后台持续占用 CPU/磁盘".to_owned();
-        }
     }
 
     // 10. [自动规则] 与 [开机自启]
     if p.is_auto_rule {
         tags |= TAG_AUTO_RULE;
     }
-    if let Some(ref st) = p.startup_match {
+    if p.startup_match.is_some() {
         tags |= TAG_STARTUP;
-        if hint.is_empty() {
-            hint = format!("开机自启：{}", st.source_label);
+    }
+
+    p.browser_info = browser_info;
+    p.tags = tags;
+    p.rule_hint = build_process_rule_hint(p, Lang::ZhCn);
+}
+
+/// 按当前界面语言动态渲染单进程的规则/状态诊断说明
+pub fn build_process_rule_hint(p: &ProcessInfo, lang: Lang) -> String {
+    let t = p.tags;
+    let is_core = (t & TAG_CORE_PROTECTED) != 0;
+
+    if is_core {
+        return if is_windows_defender_group(&p.name) || is_windows_defender_path(&p.image_path) {
+            match lang {
+                Lang::ZhCn => "Windows Defender 安全引擎（受系统 PPL 保护）",
+                Lang::EnUs => "Windows Defender Security Engine (PPL protected)",
+            }
+            .to_owned()
+        } else if p.is_critical {
+            match lang {
+                Lang::ZhCn => "系统关键进程（强制结束将导致蓝屏）",
+                Lang::EnUs => "Critical system process (terminating causes BSOD)",
+            }
+            .to_owned()
+        } else if p.is_protected_ppl {
+            match lang {
+                Lang::ZhCn => "受系统 PPL 保护（禁止外部干预）",
+                Lang::EnUs => "System PPL protected (modification blocked)",
+            }
+            .to_owned()
+        } else {
+            match lang {
+                Lang::ZhCn => "Windows 核心系统进程",
+                Lang::EnUs => "Windows core system process",
+            }
+            .to_owned()
+        };
+    }
+
+    if !p.services.is_empty() {
+        let matched_rules: Vec<_> = p
+            .services
+            .iter()
+            .filter_map(|svc| find_safe_service_rule(&svc.service_name))
+            .collect();
+        if matched_rules.len() == p.services.len() && !matched_rules.is_empty() {
+            let first = matched_rules
+                .iter()
+                .find(|r| r.safety == StopSafety::OnDemand)
+                .copied()
+                .unwrap_or(matched_rules[0]);
+            return if matched_rules.len() == 1 {
+                format!("{} — {}", first.display_name(lang), first.impact_desc(lang))
+            } else {
+                let names: Vec<&str> = matched_rules
+                    .iter()
+                    .map(|r| r.display_name(lang))
+                    .collect();
+                format!("{} ({})", names.join(" / "), first.impact_desc(lang))
+            };
+        }
+    } else if let Some(rule) = find_safe_process_rule(&p.name) {
+        if p.browser_info.is_none() {
+            return format!("{} — {}", rule.display_name(lang), rule.impact_desc(lang));
         }
     }
 
-    p.tags = tags;
-    p.rule_hint = hint;
+    if let Some(b) = p.browser_info {
+        return match b.role {
+            BrowserRole::MainProcess | BrowserRole::Extension | BrowserRole::BackgroundLeech => {
+                b.desc(lang).to_owned()
+            }
+            BrowserRole::CoreEngine | BrowserRole::UtilityProcess => {
+                format!("{} {}", b.kind.brand_name(), b.desc(lang))
+            }
+            BrowserRole::WebTab => {
+                if (t & TAG_BROWSER_DORMANT_TAB) != 0 {
+                    match lang {
+                        Lang::ZhCn => "疑似休眠网页",
+                        Lang::EnUs => "Likely dormant web tab",
+                    }
+                    .to_owned()
+                } else {
+                    match lang {
+                        Lang::ZhCn => "活跃网页",
+                        Lang::EnUs => "Active web tab",
+                    }
+                    .to_owned()
+                }
+            }
+            BrowserRole::WebView2 => {
+                let raw_host = if !p.parent_friendly.is_empty() {
+                    p.parent_friendly.as_str()
+                } else if !p.parent_name.is_empty() {
+                    p.parent_name.as_str()
+                } else {
+                    match lang {
+                        Lang::ZhCn => "系统宿主",
+                        Lang::EnUs => "System Host",
+                    }
+                };
+                let host_label = localize_family_label(raw_host, lang);
+                if !p.family_window_owner.is_empty() {
+                    match lang {
+                        Lang::ZhCn => format!("由 [{}] 启动的{}", host_label, b.desc(lang)),
+                        Lang::EnUs => format!("{} hosted by [{}]", b.desc(lang), host_label),
+                    }
+                } else {
+                    match lang {
+                        Lang::ZhCn => {
+                            format!("由 [{}] 启动的{}（宿主无窗口）", host_label, b.desc(lang))
+                        }
+                        Lang::EnUs => {
+                            format!("{} hosted by [{}] (no window)", b.desc(lang), host_label)
+                        }
+                    }
+                }
+            }
+        };
+    }
+
+    if !p.has_visible_window && (t & TAG_APP_CHILD) == 0 && p.services.is_empty() {
+        if let Some((zh_res, en_res)) = match_background_residue(&p.name, &p.image_path) {
+            return match lang {
+                Lang::ZhCn => zh_res,
+                Lang::EnUs => en_res,
+            }
+            .to_owned();
+        }
+    }
+
+    if !p.has_visible_window {
+        if !p.family_window_owner.is_empty() {
+            let owner = localize_family_label(&p.family_window_owner, lang);
+            return match lang {
+                Lang::ZhCn => format!("所属 [{owner}] 的软件子进程"),
+                Lang::EnUs => format!("Subprocess of [{owner}]"),
+            };
+        } else if (t & TAG_APP) != 0 && !p.parent_friendly.is_empty() && p.file_description.is_empty()
+        {
+            let parent = localize_family_label(&p.parent_friendly, lang);
+            return match lang {
+                Lang::ZhCn => format!("由 [{parent}] 启动的后台进程"),
+                Lang::EnUs => format!("Background process spawned by [{parent}]"),
+            };
+        }
+    }
+
+    if p.is_bg_leech {
+        return match lang {
+            Lang::ZhCn => "无窗口后台持续占用 CPU/磁盘",
+            Lang::EnUs => "Windowless background process using CPU/Disk",
+        }
+        .to_owned();
+    }
+
+    if let Some(ref st) = p.startup_match {
+        return match lang {
+            Lang::ZhCn => format!("开机自启：{}", st.localized_source(lang)),
+            Lang::EnUs => format!("Startup: {}", st.localized_source(lang)),
+        };
+    }
+
+    String::new()
 }
 
 #[inline]

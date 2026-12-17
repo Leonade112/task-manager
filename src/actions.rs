@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SET_QUOTA, PROCESS_SUSPEND_RESUME, PROCESS_TERMINATE,
 };
 
+use crate::i18n::Lang;
 use crate::process::ProcessInfo;
 use crate::tags::{is_core_protected, is_core_service, is_hardcoded_core_process};
 use crate::win_api::{
@@ -47,14 +48,15 @@ pub enum BatchAction {
 
 #[allow(dead_code)]
 impl BatchAction {
-    pub fn display_name(self) -> &'static str {
+    pub fn display_name(self, lang: Lang) -> &'static str {
+        let s = lang.strings();
         match self {
-            Self::EnableEcoMode => "开启效率模式",
-            Self::DisableEcoMode => "关闭效率模式",
-            Self::TrimWorkingSet => "释放物理内存",
-            Self::Suspend => "挂起进程",
-            Self::Resume => "恢复进程",
-            Self::TerminateOrStopService => "安全结束 / 停止服务",
+            Self::EnableEcoMode => s.act_eco_on,
+            Self::DisableEcoMode => s.act_eco_off,
+            Self::TrimWorkingSet => s.act_trim_mem,
+            Self::Suspend => s.act_suspend,
+            Self::Resume => s.act_resume,
+            Self::TerminateOrStopService => s.act_terminate,
         }
     }
 }
@@ -80,24 +82,39 @@ pub struct BatchActionReport {
 
 #[allow(dead_code)]
 impl BatchActionReport {
-    /// 生成简明中文结果摘要（供第 4 步状态栏或结果弹窗展示）
-    pub fn format_summary(&self, action: BatchAction) -> String {
-        let mut msg = format!(
-            "{}完成：成功 {} 项，跳过核心保护 {} 项",
-            action.display_name(),
-            self.succeeded,
-            self.skipped_protected
-        );
+    /// 生成简明结果摘要（供状态栏或结果弹窗展示）
+    pub fn format_summary(&self, action: BatchAction, lang: Lang) -> String {
+        let name = action.display_name(lang);
+        let mut msg = match lang {
+            Lang::ZhCn => format!(
+                "{name}完成：成功 {} 项，跳过核心保护 {} 项",
+                self.succeeded, self.skipped_protected
+            ),
+            Lang::EnUs => format!(
+                "{name} done: {} succeeded, {} core-protected skipped",
+                self.succeeded, self.skipped_protected
+            ),
+        };
         if self.skipped_self > 0 {
-            msg.push_str(&format!("，跳过自身 {} 项", self.skipped_self));
+            match lang {
+                Lang::ZhCn => msg.push_str(&format!("，跳过自身 {} 项", self.skipped_self)),
+                Lang::EnUs => msg.push_str(&format!(", {} self skipped", self.skipped_self)),
+            }
         }
         if !self.failed.is_empty() {
-            msg.push_str(&format!("，失败 {} 项", self.failed.len()));
+            match lang {
+                Lang::ZhCn => msg.push_str(&format!("，失败 {} 项", self.failed.len())),
+                Lang::EnUs => msg.push_str(&format!(", {} failed", self.failed.len())),
+            }
             for err in self.failed.iter().take(5) {
                 msg.push_str(&format!("\r\n  • {} (PID {}): {}", err.name, err.pid, err.reason));
             }
             if self.failed.len() > 5 {
-                msg.push_str(&format!("\r\n  … 其余 {} 项失败略", self.failed.len() - 5));
+                let rem = self.failed.len() - 5;
+                match lang {
+                    Lang::ZhCn => msg.push_str(&format!("\r\n  … 其余 {rem} 项失败略")),
+                    Lang::EnUs => msg.push_str(&format!("\r\n  … {rem} more failed")),
+                }
             }
         }
         msg
@@ -106,7 +123,11 @@ impl BatchActionReport {
 
 /// 批量执行入口：强制校验并跳过 [核心保护] 进程与当前任务管理器自身 PID
 #[allow(dead_code)]
-pub fn execute_batch(action: BatchAction, targets: &[&ProcessInfo]) -> BatchActionReport {
+pub fn execute_batch(
+    action: BatchAction,
+    targets: &[&ProcessInfo],
+    lang: Lang,
+) -> BatchActionReport {
     let mut report = BatchActionReport::default();
     let self_pid = std::process::id();
 
@@ -124,12 +145,12 @@ pub fn execute_batch(action: BatchAction, targets: &[&ProcessInfo]) -> BatchActi
         }
 
         let res = match action {
-            BatchAction::EnableEcoMode => set_eco_mode(proc_info.pid, true),
-            BatchAction::DisableEcoMode => set_eco_mode(proc_info.pid, false),
-            BatchAction::TrimWorkingSet => trim_working_set(proc_info.pid),
-            BatchAction::Suspend => suspend_process(proc_info.pid),
-            BatchAction::Resume => resume_process(proc_info.pid),
-            BatchAction::TerminateOrStopService => terminate_or_stop_service(proc_info),
+            BatchAction::EnableEcoMode => set_eco_mode_lang(proc_info.pid, true, lang),
+            BatchAction::DisableEcoMode => set_eco_mode_lang(proc_info.pid, false, lang),
+            BatchAction::TrimWorkingSet => trim_working_set_lang(proc_info.pid, lang),
+            BatchAction::Suspend => suspend_process(proc_info.pid, lang),
+            BatchAction::Resume => resume_process(proc_info.pid, lang),
+            BatchAction::TerminateOrStopService => terminate_or_stop_service(proc_info, lang),
         };
 
         match res {
@@ -173,11 +194,16 @@ fn is_hard_redline(proc_info: &ProcessInfo) -> bool {
 /// 动作 1：开启 / 关闭效率模式（IDLE_PRIORITY_CLASS + ProcessPowerThrottling EcoQoS）
 #[allow(dead_code)]
 pub fn set_eco_mode(pid: u32, enable: bool) -> Result<(), String> {
+    set_eco_mode_lang(pid, enable, Lang::ZhCn)
+}
+
+#[allow(dead_code)]
+pub fn set_eco_mode_lang(pid: u32, enable: bool, lang: Lang) -> Result<(), String> {
     let handle = open_process_with_access(
         pid,
         PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION,
     )
-    .map_err(format_win32_error)?;
+    .map_err(|e| format_win32_error(e, lang))?;
 
     let priority = if enable {
         IDLE_PRIORITY_CLASS
@@ -217,17 +243,17 @@ pub fn set_eco_mode(pid: u32, enable: bool) -> Result<(), String> {
     }
 
     let code = if !eco_ok { eco_err } else { prio_err };
-    Err(format_win32_error(code))
+    Err(format_win32_error(code, lang))
 }
 
 /// 动作 2：无损释放物理内存（EmptyWorkingSet + SetProcessWorkingSetSizeEx 兜底）
 #[allow(dead_code)]
-pub fn trim_working_set(pid: u32) -> Result<(), String> {
+pub fn trim_working_set_lang(pid: u32, lang: Lang) -> Result<(), String> {
     let handle = open_process_with_access(
         pid,
         PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
     )
-    .map_err(format_win32_error)?;
+    .map_err(|e| format_win32_error(e, lang))?;
 
     if unsafe { K32EmptyWorkingSet(handle.as_raw()) } != FALSE {
         return Ok(());
@@ -237,47 +263,60 @@ pub fn trim_working_set(pid: u32) -> Result<(), String> {
         return Ok(());
     }
 
-    Err(format_win32_error(unsafe { GetLastError() }))
+    Err(format_win32_error(unsafe { GetLastError() }, lang))
 }
 
 /// 动作 3a：调用 NtSuspendProcess 挂起目标进程
 #[allow(dead_code)]
-pub fn suspend_process(pid: u32) -> Result<(), String> {
+pub fn suspend_process(pid: u32, lang: Lang) -> Result<(), String> {
     let handle = open_process_with_access(pid, PROCESS_SUSPEND_RESUME)
-        .map_err(format_win32_error)?;
+        .map_err(|e| format_win32_error(e, lang))?;
     let status = NtApi::get().suspend_process(handle.as_raw());
     if status >= 0 {
         Ok(())
     } else {
-        Err(format!("挂起失败 (NTSTATUS 0x{:08X})", status as u32))
+        Err(match lang {
+            Lang::ZhCn => format!("挂起失败 (NTSTATUS 0x{:08X})", status as u32),
+            Lang::EnUs => format!("Suspend failed (NTSTATUS 0x{:08X})", status as u32),
+        })
     }
 }
 
 /// 动作 3b：调用 NtResumeProcess 恢复目标进程
 #[allow(dead_code)]
-pub fn resume_process(pid: u32) -> Result<(), String> {
+pub fn resume_process(pid: u32, lang: Lang) -> Result<(), String> {
     let handle = open_process_with_access(pid, PROCESS_SUSPEND_RESUME)
-        .map_err(format_win32_error)?;
+        .map_err(|e| format_win32_error(e, lang))?;
     let status = NtApi::get().resume_process(handle.as_raw());
     if status >= 0 {
         Ok(())
     } else {
-        Err(format!("恢复失败 (NTSTATUS 0x{:08X})", status as u32))
+        Err(match lang {
+            Lang::ZhCn => format!("恢复失败 (NTSTATUS 0x{:08X})", status as u32),
+            Lang::EnUs => format!("Resume failed (NTSTATUS 0x{:08X})", status as u32),
+        })
     }
 }
 
 /// 动作 4：安全结束进程 / 停止关联的 Windows 服务
 /// 若进程关联了运行中服务，优先通过 SCM 发送 SERVICE_CONTROL_STOP，避免 SCM 自动重启
 #[allow(dead_code)]
-pub fn terminate_or_stop_service(proc_info: &ProcessInfo) -> Result<(), String> {
+pub fn terminate_or_stop_service(proc_info: &ProcessInfo, lang: Lang) -> Result<(), String> {
+    let s = lang.strings();
     if !proc_info.services.is_empty() {
         let scm = SafeScHandle::new(unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) })
-            .ok_or_else(|| format!("打开服务管理器失败: {}", format_win32_error(unsafe { GetLastError() })))?;
+            .ok_or_else(|| {
+                format!(
+                    "{}: {}",
+                    s.err_open_scm,
+                    format_win32_error(unsafe { GetLastError() }, lang)
+                )
+            })?;
 
         let mut errors = Vec::new();
         for svc in &proc_info.services {
             if is_core_service(&svc.service_name) {
-                errors.push(format!("{} 为核心服务，已拒绝停止", svc.service_name));
+                errors.push(format!("{} {}", svc.service_name, s.err_core_svc_refused));
                 continue;
             }
             let wide_name = to_wide(&svc.service_name);
@@ -288,11 +327,18 @@ pub fn terminate_or_stop_service(proc_info: &ProcessInfo) -> Result<(), String> 
                     SERVICE_STOP | SERVICE_QUERY_STATUS,
                 )
             }) else {
-                errors.push(format!(
-                    "打开服务 {} 失败: {}",
-                    svc.service_name,
-                    format_win32_error(unsafe { GetLastError() })
-                ));
+                errors.push(match lang {
+                    Lang::ZhCn => format!(
+                        "打开服务 {} 失败: {}",
+                        svc.service_name,
+                        format_win32_error(unsafe { GetLastError() }, lang)
+                    ),
+                    Lang::EnUs => format!(
+                        "Open service {} failed: {}",
+                        svc.service_name,
+                        format_win32_error(unsafe { GetLastError() }, lang)
+                    ),
+                });
                 continue;
             };
 
@@ -301,11 +347,18 @@ pub fn terminate_or_stop_service(proc_info: &ProcessInfo) -> Result<(), String> 
             if ok == FALSE {
                 let err = unsafe { GetLastError() };
                 if err != ERROR_SERVICE_NOT_ACTIVE {
-                    errors.push(format!(
-                        "停止服务 {} 失败: {}",
-                        svc.service_name,
-                        format_win32_error(err)
-                    ));
+                    errors.push(match lang {
+                        Lang::ZhCn => format!(
+                            "停止服务 {} 失败: {}",
+                            svc.service_name,
+                            format_win32_error(err, lang)
+                        ),
+                        Lang::EnUs => format!(
+                            "Stop service {} failed: {}",
+                            svc.service_name,
+                            format_win32_error(err, lang)
+                        ),
+                    });
                 }
             }
         }
@@ -313,15 +366,19 @@ pub fn terminate_or_stop_service(proc_info: &ProcessInfo) -> Result<(), String> 
         if errors.is_empty() {
             Ok(())
         } else {
-            Err(errors.join("；"))
+            let sep = match lang {
+                Lang::ZhCn => "；",
+                Lang::EnUs => "; ",
+            };
+            Err(errors.join(sep))
         }
     } else {
         let handle = open_process_with_access(proc_info.pid, PROCESS_TERMINATE)
-            .map_err(format_win32_error)?;
+            .map_err(|e| format_win32_error(e, lang))?;
         if unsafe { TerminateProcess(handle.as_raw(), 1) } != FALSE {
             Ok(())
         } else {
-            Err(format_win32_error(unsafe { GetLastError() }))
+            Err(format_win32_error(unsafe { GetLastError() }, lang))
         }
     }
 }
@@ -380,12 +437,16 @@ pub fn collect_process_tree_targets<'a>(
 }
 
 #[allow(dead_code)]
-fn format_win32_error(code: u32) -> String {
+fn format_win32_error(code: u32, lang: Lang) -> String {
+    let s = lang.strings();
     match code {
-        ERROR_ACCESS_DENIED => "拒绝访问 (权限不足或受保护进程)".to_owned(),
-        ERROR_INVALID_PARAMETER => "目标进程不支持该操作或已退出".to_owned(),
-        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => "该服务当前不接受停止控制".to_owned(),
-        ERROR_SERVICE_NOT_ACTIVE => "服务已处于停止状态".to_owned(),
-        _ => format!("系统错误码 {code}"),
+        ERROR_ACCESS_DENIED => s.err_access_denied.to_owned(),
+        ERROR_INVALID_PARAMETER => s.err_invalid_param.to_owned(),
+        ERROR_SERVICE_CANNOT_ACCEPT_CTRL => s.err_svc_no_ctrl.to_owned(),
+        ERROR_SERVICE_NOT_ACTIVE => s.err_svc_inactive.to_owned(),
+        _ => match lang {
+            Lang::ZhCn => format!("系统错误码 {code}"),
+            Lang::EnUs => format!("Win32 error {code}"),
+        },
     }
 }

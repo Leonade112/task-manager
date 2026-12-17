@@ -10,9 +10,11 @@ use windows_sys::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, HBITMAP, HDC, HFONT, HPEN, SRCCOPY, TRANSPARENT,
 };
 
+use crate::i18n::Lang;
 use crate::pawnio::PawnIoStatus;
 use crate::process::{ProcessInfo, SystemPerfStats};
 use crate::tags::rgb;
+use crate::theme::{ThemeMode, ThemePalette, LIGHT_PALETTE};
 use crate::win_api::gdiplus::{
     colorref_to_argb, draw_elevated_card, draw_line_cached, draw_round_rect,
     draw_round_rect_cached, draw_segment_thumb, draw_swift_area_chart, fill_circle_cached,
@@ -23,62 +25,10 @@ use crate::win_api::to_wide;
 /// 150 点环形历史容量（2 秒/点，完整覆盖约 5 分钟资源曲线与 Top 5 进程快照）
 pub const HISTORY_CAP: usize = 150;
 
-// ===== 三级纵深冷灰蓝浅色视觉体系 =====
-const COL_BG: u32 = rgb(0xEC, 0xEF, 0xF4); // Level 1：苹果冷灰蓝画布 #ECEFF4
-const COL_CARD: u32 = rgb(0xFF, 0xFF, 0xFF); // Level 2：柔和投影纯白主卡 #FFFFFF
-const COL_BORDER: u32 = rgb(0xE2, 0xE8, 0xF0);
-const COL_SUBCARD_BG: u32 = rgb(0xF6, 0xF8, 0xFB); // Level 3：内嵌微灰子卡 #F6F8FB
-const COL_SUBCARD_BORDER: u32 = rgb(0xE8, 0xEC, 0xF2);
-const COL_CHART_BG: u32 = rgb(0xFA, 0xFC, 0xFF);
-const COL_CHART_BORDER: u32 = rgb(0xE8, 0xEC, 0xF2);
-
-// 状态自适应极淡高级底色（正常白 / 负载较高暖琥珀 / 高危珊瑚红）
-const COL_ELEV_CARD_BG: u32 = rgb(0xFF, 0xF8, 0xEB); // #FFF8EB
-const COL_ELEV_CARD_BD: u32 = rgb(0xFD, 0xE6, 0x8A); // #FDE68A
-const COL_ELEV_ACCENT: u32 = rgb(0xD9, 0x77, 0x06); // #D97706
-const COL_ELEV_BADGE_BG: u32 = rgb(0xFE, 0xF3, 0xC7);
-const COL_ELEV_BADGE_BD: u32 = rgb(0xFC, 0xD3, 0x4D);
-
-const COL_CRIT_CARD_BG: u32 = rgb(0xFF, 0xF1, 0xF2); // #FFF1F2
-const COL_CRIT_CARD_BD: u32 = rgb(0xFE, 0xCD, 0xD3); // #FECDD3
-const COL_CRIT_ACCENT: u32 = rgb(0xE1, 0x1D, 0x48); // #E11D48
-const COL_CRIT_BADGE_BG: u32 = rgb(0xFF, 0xE4, 0xE6);
-const COL_CRIT_BADGE_BD: u32 = rgb(0xFD, 0xA4, 0xAF);
-
-// 历史快照温和强调描边（去刺眼满屏蓝）
-const COL_PIN_BORDER: u32 = rgb(0xC5, 0xDA, 0xF8);
-const COL_PIN_SNAP_BG: u32 = rgb(0xFA, 0xFC, 0xFF);
-
-// Apple 连体分段控制器灰槽
-const COL_SEG_TRACK: u32 = rgb(0xE4, 0xE7, 0xED);
-
-const COL_TEXT_PRIMARY: u32 = rgb(0x11, 0x18, 0x27); // 深墨黑主标题/进程名 #111827
-const COL_TEXT_AUX_NUM: u32 = rgb(0x4B, 0x55, 0x63); // 克制中性深灰辅助指标 #4B5563
-const COL_TEXT_DESC: u32 = rgb(0x47, 0x55, 0x69);
-const COL_TEXT_MUTED: u32 = rgb(0x7C, 0x87, 0x99);
-const COL_TEXT_FAINT: u32 = rgb(0x94, 0xA3, 0xB8);
-
-const COL_APPLE_BLUE: u32 = rgb(0x00, 0x7A, 0xFF);
-const COL_APPLE_PURPLE: u32 = rgb(0xAF, 0x52, 0xDE);
-const COL_APPLE_GREEN: u32 = rgb(0x34, 0xC7, 0x59);
-const COL_APPLE_ORANGE: u32 = rgb(0xFF, 0x95, 0x00);
-
-const COL_LINK_PILL_BG: u32 = rgb(0xEA, 0xF3, 0xFF);
-const COL_LINK_PILL_BD: u32 = rgb(0xC5, 0xDD, 0xFF);
-const COL_NEUTRAL_PILL_BG: u32 = rgb(0xF1, 0xF5, 0xF9);
-const COL_NEUTRAL_PILL_BD: u32 = rgb(0xE2, 0xE8, 0xF0);
-const COL_PURPLE_PILL_BG: u32 = rgb(0xF5, 0xEE, 0xFF);
-const COL_PURPLE_PILL_BD: u32 = rgb(0xE3, 0xD0, 0xFF);
-const COL_POWER_PILL_BG: u32 = rgb(0xFF, 0xF7, 0xED);
-const COL_POWER_PILL_BD: u32 = rgb(0xFD, 0xDC, 0xB5);
-const COL_POWER_PILL_FG: u32 = rgb(0xC2, 0x5E, 0x00);
-
-const CARD_THEME_COLS: [u32; 4] = [
-    COL_APPLE_BLUE,
-    COL_APPLE_PURPLE,
-    COL_APPLE_GREEN,
-    COL_APPLE_ORANGE,
-];
+#[inline]
+pub fn card_theme_cols(pal: &ThemePalette) -> [u32; 4] {
+    [pal.cpu_line, pal.mem_line, pal.disk_line, pal.gpu_line]
+}
 
 /// 三段式功能性负载/温控语义等级（驱动总览卡片、缩略卡片与左下角常驻硬件卡片的柔和自适应微色调）
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,40 +86,46 @@ pub fn disk_load_level(disk_mb_s: f64) -> LoadLevel {
 
 /// 返回指定负载等级对应的柔和底色/描边/强调色与提示微标（供 perf_ui 与侧栏硬件卡片统一复用）
 #[inline]
-pub fn load_level_surface(level: LoadLevel, normal_accent: u32) -> (u32, u32, u32, Option<&'static str>) {
+pub fn load_level_surface(
+    level: LoadLevel,
+    normal_accent: u32,
+    pal: &ThemePalette,
+    lang: Lang,
+) -> (u32, u32, u32, Option<&'static str>) {
+    let s = lang.strings();
     match level {
-        LoadLevel::Normal => (COL_CARD, COL_BORDER, normal_accent, None),
+        LoadLevel::Normal => (pal.card, pal.border, normal_accent, None),
         LoadLevel::Elevated => (
-            COL_ELEV_CARD_BG,
-            COL_ELEV_CARD_BD,
-            COL_ELEV_ACCENT,
-            Some("负载较高"),
+            pal.elev_card_bg,
+            pal.elev_card_bd,
+            pal.elev_accent,
+            Some(s.load_elevated),
         ),
         LoadLevel::Critical => (
-            COL_CRIT_CARD_BG,
-            COL_CRIT_CARD_BD,
-            COL_CRIT_ACCENT,
-            Some("高载警告"),
+            pal.crit_card_bg,
+            pal.crit_card_bd,
+            pal.crit_accent,
+            Some(s.load_critical),
         ),
     }
 }
 
 /// 统一苹果温区配色（<75°C 沉稳深青，75~85°C 暖琥珀，>85°C 珊瑚警示红）
 #[inline]
-pub fn thermal_pill_colors(temp_c: f32) -> (u32, u32, u32) {
+pub fn thermal_pill_colors(temp_c: f32, pal: &ThemePalette) -> (u32, u32, u32) {
     if temp_c > 85.0 {
-        (COL_CRIT_BADGE_BG, COL_CRIT_BADGE_BD, COL_CRIT_ACCENT)
+        (pal.crit_badge_bg, pal.crit_badge_bd, pal.crit_accent)
     } else if temp_c >= 75.0 {
-        (COL_ELEV_BADGE_BG, COL_ELEV_BADGE_BD, COL_ELEV_ACCENT)
+        (pal.elev_badge_bg, pal.elev_badge_bd, pal.elev_accent)
     } else {
-        (rgb(0xEC, 0xFD, 0xF5), rgb(0xC6, 0xF0, 0xDC), rgb(0x0F, 0x76, 0x6E))
+        (pal.cool_badge_bg, pal.cool_badge_bd, pal.cool_badge_fg)
     }
 }
 
 /// 统一温区纯文字色
 #[inline]
-pub fn thermal_text_color(temp_c: f32) -> u32 {
-    thermal_pill_colors(temp_c).2
+pub fn thermal_text_color(temp_c: f32, pal: &ThemePalette) -> u32 {
+    thermal_pill_colors(temp_c, pal).2
 }
 
 /// 性能监控页视图模式：2×2 总览 ↔ Win11 详情下钻视图
@@ -389,7 +345,7 @@ impl PerfHistoryPoint {
         }
     }
 
-    fn summary_metric_line(&self, slot: usize) -> String {
+    fn summary_metric_line(&self, slot: usize, lang: Lang) -> String {
         match slot {
             0 => {
                 let mut m = format!("CPU {:.1}%", self.cpu_pct);
@@ -405,16 +361,23 @@ impl PerfHistoryPoint {
                 m
             }
             1 => {
+                let mem_lbl = match lang {
+                    Lang::ZhCn => "内存",
+                    Lang::EnUs => "RAM",
+                };
                 if self.mem_total_gb > 0.1 {
                     format!(
-                        "内存 {:.1} / {:.1} GB ({:.0}%)",
+                        "{mem_lbl} {:.1} / {:.1} GB ({:.0}%)",
                         self.mem_used_gb, self.mem_total_gb, self.mem_pct
                     )
                 } else {
-                    format!("内存 {:.1} GB ({:.0}%)", self.mem_used_gb, self.mem_pct)
+                    format!("{mem_lbl} {:.1} GB ({:.0}%)", self.mem_used_gb, self.mem_pct)
                 }
             }
-            2 => format!("磁盘读写 {:.1} MB/s", self.disk_mb_s),
+            2 => match lang {
+                Lang::ZhCn => format!("磁盘读写 {:.1} MB/s", self.disk_mb_s),
+                Lang::EnUs => format!("Disk I/O {:.1} MB/s", self.disk_mb_s),
+            },
             _ => {
                 let mut m = format!("GPU {:.0}%", self.gpu_pct);
                 if let Some(v) = self.gpu_temp_c {
@@ -427,7 +390,11 @@ impl PerfHistoryPoint {
                     m.push_str(&format!(" · {} MHz", c));
                 }
                 if self.gpu_vram_used_gb > 0.05 {
-                    m.push_str(&format!(" · 显存 {:.1}G", self.gpu_vram_used_gb));
+                    let vram_lbl = match lang {
+                        Lang::ZhCn => "显存",
+                        Lang::EnUs => "VRAM",
+                    };
+                    m.push_str(&format!(" · {vram_lbl} {:.1}G", self.gpu_vram_used_gb));
                 }
                 m
             }
@@ -435,13 +402,15 @@ impl PerfHistoryPoint {
     }
 }
 
-/// 供主窗口传入的 3 级标准字号上下文（全应用统一 Microsoft YaHei UI：L1=15pt / L2=9.5pt / L3=8pt）
+/// 供主窗口传入的 3 级标准字号与双语双主题上下文
 pub struct PerfPaintCtx {
     pub dpi: u32,
     pub font_l1: HFONT,
     pub font_l2: HFONT,
     pub font_l3: HFONT,
     pub grid_pen: HPEN,
+    pub lang: Lang,
+    pub theme: ThemeMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -492,6 +461,7 @@ fn offset_rect(r: RECT, dx: i32, dy: i32) -> RECT {
 pub struct PerfPageRenderer {
     view_mode: PerfViewMode,
     cpu_chart_mode: CpuChartMode,
+    applied_theme: ThemeMode,
 
     // 点击钉住（Pin）时间指针状态
     pinned_tick_id: Option<u64>,
@@ -553,15 +523,21 @@ pub struct PerfPageRenderer {
     pinned_detail_btn_local: Option<(RECT, PerfDetailTab)>,
     pinned_card_rect_local: Option<RECT>,
     detail_top5_rows: Vec<(RECT, u32, String)>,
+    overview_detail_rects: [RECT; 4],
+    overview_detail_bgs: [u32; 4],
 
     hover: PerfHover,
+    is_scrubbing: bool,
 }
 
 impl PerfPageRenderer {
     pub fn new() -> Self {
+        let pal = &LIGHT_PALETTE;
+        let tcols = card_theme_cols(pal);
         Self {
             view_mode: PerfViewMode::Overview,
             cpu_chart_mode: CpuChartMode::Overall,
+            applied_theme: ThemeMode::Light,
             pinned_tick_id: None,
             pinned_overview_slot: None,
             base_dc: null_mut(),
@@ -575,40 +551,40 @@ impl PerfPageRenderer {
             ov_old_bmp: null_mut(),
             ov_w: 0,
             ov_h: 0,
-            gp_dash_pen: GpPen::dotted(colorref_to_argb(0xD0, rgb(0x7C, 0x87, 0x99)), 1.2),
-            gp_grid_h_pen: GpPen::dotted(colorref_to_argb(0x90, rgb(0xCB, 0xD5, 0xE1)), 1.0),
-            gp_grid_v_pen: GpPen::dotted(colorref_to_argb(0x55, rgb(0xCB, 0xD5, 0xE1)), 1.0),
+            gp_dash_pen: GpPen::dotted(pal.dash_pen_argb, 1.2),
+            gp_grid_h_pen: GpPen::dotted(pal.grid_h_argb, 1.0),
+            gp_grid_v_pen: GpPen::dotted(pal.grid_v_argb, 1.0),
             gp_peak_pens: [
-                GpPen::dotted(colorref_to_argb(0x52, COL_APPLE_BLUE), 1.0),
-                GpPen::dotted(colorref_to_argb(0x52, COL_APPLE_PURPLE), 1.0),
-                GpPen::dotted(colorref_to_argb(0x52, COL_APPLE_GREEN), 1.0),
-                GpPen::dotted(colorref_to_argb(0x52, COL_APPLE_ORANGE), 1.0),
+                GpPen::dotted(colorref_to_argb(0x52, tcols[0]), 1.0),
+                GpPen::dotted(colorref_to_argb(0x52, tcols[1]), 1.0),
+                GpPen::dotted(colorref_to_argb(0x52, tcols[2]), 1.0),
+                GpPen::dotted(colorref_to_argb(0x52, tcols[3]), 1.0),
             ],
-            gp_tip_bg: GpBrush::solid(0xFCFF_FFFF),
-            gp_tip_border: GpPen::solid(colorref_to_argb(0xFF, rgb(0xCB, 0xD5, 0xE1)), 1.0),
-            gp_dot_border: GpPen::solid(0xFFFF_FFFF, 2.0),
-            gp_peak_border: GpPen::solid(0xFFFF_FFFF, 1.3),
+            gp_tip_bg: GpBrush::solid(pal.tip_bg_argb),
+            gp_tip_border: GpPen::solid(pal.tip_border_argb, 1.0),
+            gp_dot_border: GpPen::solid(pal.dot_border_argb, 2.0),
+            gp_peak_border: GpPen::solid(pal.dot_border_argb, 1.3),
             gp_dot_brushes: [
-                GpBrush::solid(colorref_to_argb(0xFF, COL_APPLE_BLUE)),
-                GpBrush::solid(colorref_to_argb(0xFF, COL_APPLE_PURPLE)),
-                GpBrush::solid(colorref_to_argb(0xFF, COL_APPLE_GREEN)),
-                GpBrush::solid(colorref_to_argb(0xFF, COL_APPLE_ORANGE)),
+                GpBrush::solid(colorref_to_argb(0xFF, tcols[0])),
+                GpBrush::solid(colorref_to_argb(0xFF, tcols[1])),
+                GpBrush::solid(colorref_to_argb(0xFF, tcols[2])),
+                GpBrush::solid(colorref_to_argb(0xFF, tcols[3])),
             ],
             gp_pin_lines: [
-                GpPen::solid(colorref_to_argb(0xD8, COL_APPLE_BLUE), 1.5),
-                GpPen::solid(colorref_to_argb(0xD8, COL_APPLE_PURPLE), 1.5),
-                GpPen::solid(colorref_to_argb(0xD8, COL_APPLE_GREEN), 1.5),
-                GpPen::solid(colorref_to_argb(0xD8, COL_APPLE_ORANGE), 1.5),
+                GpPen::solid(colorref_to_argb(0xD8, tcols[0]), 1.5),
+                GpPen::solid(colorref_to_argb(0xD8, tcols[1]), 1.5),
+                GpPen::solid(colorref_to_argb(0xD8, tcols[2]), 1.5),
+                GpPen::solid(colorref_to_argb(0xD8, tcols[3]), 1.5),
             ],
             gp_pin_halos: [
-                GpBrush::solid(colorref_to_argb(0x38, COL_APPLE_BLUE)),
-                GpBrush::solid(colorref_to_argb(0x38, COL_APPLE_PURPLE)),
-                GpBrush::solid(colorref_to_argb(0x38, COL_APPLE_GREEN)),
-                GpBrush::solid(colorref_to_argb(0x38, COL_APPLE_ORANGE)),
+                GpBrush::solid(colorref_to_argb(0x38, tcols[0])),
+                GpBrush::solid(colorref_to_argb(0x38, tcols[1])),
+                GpBrush::solid(colorref_to_argb(0x38, tcols[2])),
+                GpBrush::solid(colorref_to_argb(0x38, tcols[3])),
             ],
-            gp_white_brush: GpBrush::solid(0xFFFF_FFFF),
-            gp_core_hover_pen: GpPen::solid(colorref_to_argb(0xFF, COL_APPLE_BLUE), 1.6),
-            gp_card_hover_pen: GpPen::solid(colorref_to_argb(0x88, COL_APPLE_BLUE), 1.5),
+            gp_white_brush: GpBrush::solid(colorref_to_argb(0xFF, pal.card)),
+            gp_core_hover_pen: GpPen::solid(colorref_to_argb(0xFF, tcols[0]), 1.6),
+            gp_card_hover_pen: GpPen::solid(colorref_to_argb(0x88, tcols[0]), 1.5),
             chart_rects: [empty_rect(); 4],
             chart_inner: [empty_rect(); 4],
             curve_pts: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
@@ -640,7 +616,10 @@ impl PerfPageRenderer {
             pinned_detail_btn_local: None,
             pinned_card_rect_local: None,
             detail_top5_rows: Vec::new(),
+            overview_detail_rects: [empty_rect(); 4],
+            overview_detail_bgs: [pal.card; 4],
             hover: PerfHover::None,
+            is_scrubbing: false,
         }
     }
 
@@ -667,23 +646,114 @@ impl PerfPageRenderer {
         }
     }
 
-    /// 点击曲线图任意时间点：钉住该 tick_id；再次点击同一时刻自动解除锁定
-    pub fn pin_sample(&mut self, slot: usize, tick_id: u64) {
-        let same_pin = match self.view_mode {
+    pub fn is_scrubbing(&self) -> bool {
+        self.is_scrubbing
+    }
+
+    pub fn is_pinned_at(&self, slot: usize, tick_id: u64) -> bool {
+        match self.view_mode {
             PerfViewMode::Overview => {
                 self.pinned_tick_id == Some(tick_id) && self.pinned_overview_slot == Some(slot)
             }
             PerfViewMode::Detail(_) => self.pinned_tick_id == Some(tick_id),
-        };
-        if same_pin {
-            self.pinned_tick_id = None;
-            self.pinned_overview_slot = None;
-        } else {
+        }
+    }
+
+    pub fn begin_scrub(&mut self) {
+        self.is_scrubbing = true;
+    }
+
+    pub fn end_scrub(&mut self) -> bool {
+        let was = self.is_scrubbing;
+        self.is_scrubbing = false;
+        was
+    }
+
+    /// 拖动擦洗曲线：直接锁定对应 tick_id（不反选取消）
+    pub fn pin_sample_exact(&mut self, slot: usize, tick_id: u64) -> bool {
+        let changed =
+            self.pinned_tick_id != Some(tick_id) || self.pinned_overview_slot != Some(slot);
+        if changed {
             self.pinned_tick_id = Some(tick_id);
             self.pinned_overview_slot = Some(slot);
+            self.hover = PerfHover::None;
+            self.dirty = true;
         }
-        self.hover = PerfHover::None;
-        self.dirty = true;
+        changed
+    }
+
+    /// 命中或拖动擦洗坐标映射（支持左右钳位在图表区域内丝滑跟踪）
+    pub fn hit_test_chart_scrub(
+        &self,
+        client_pt: POINT,
+        area: RECT,
+        history_len: usize,
+    ) -> Option<(usize, u64)> {
+        if history_len < 2
+            || self.cached_history_len != history_len
+            || self.history_tick_ids.len() != history_len
+        {
+            return None;
+        }
+        let lx = client_pt.x - area.left;
+        let ly = client_pt.y - area.top;
+
+        let slot = match self.view_mode {
+            PerfViewMode::Detail(tab) => {
+                if tab == PerfDetailTab::Cpu && self.cpu_chart_mode == CpuChartMode::LogicalCores {
+                    return None;
+                }
+                let s = tab.index();
+                if self.is_scrubbing {
+                    s
+                } else {
+                    let rc = self.chart_rects[s];
+                    let inner = self.chart_inner[s];
+                    if lx >= inner.left && lx <= inner.right && ly >= rc.top && ly <= rc.bottom {
+                        s
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            PerfViewMode::Overview => {
+                if self.is_scrubbing {
+                    self.pinned_overview_slot.filter(|&s| s < 4)?
+                } else {
+                    if let Some(rc) = self.pinned_card_rect_local {
+                        if rect_contains(rc, lx, ly) {
+                            return None;
+                        }
+                    }
+                    let mut matched = None;
+                    for s in 0..4 {
+                        let rc = self.chart_rects[s];
+                        let inner = self.chart_inner[s];
+                        if lx >= inner.left
+                            && lx <= inner.right
+                            && ly >= rc.top
+                            && ly <= rc.bottom
+                        {
+                            matched = Some(s);
+                            break;
+                        }
+                    }
+                    matched?
+                }
+            }
+        };
+
+        let inner = self.chart_inner[slot];
+        if self.curve_pts[slot].len() != history_len || inner.right <= inner.left {
+            return None;
+        }
+        let clamped_x = lx.clamp(inner.left, inner.right);
+        let gw = (inner.right - inner.left).max(1) as f64;
+        let ratio = ((clamped_x - inner.left) as f64 / gw).clamp(0.0, 1.0);
+        let vis_count = history_len.min(HISTORY_CAP);
+        let rel = (ratio * (vis_count.saturating_sub(1)) as f64).round() as usize;
+        let sidx = (self.start_slot + rel).min(history_len - 1);
+        self.history_tick_ids.get(sidx).map(|&tid| (slot, tid))
     }
 
     /// 逐帧微调钉住指针（点击 ‹ / › 或按键盘左/右方向键）
@@ -1013,6 +1083,50 @@ impl PerfPageRenderer {
         None
     }
 
+    fn sync_theme_resources(&mut self, theme: ThemeMode) {
+        if self.applied_theme == theme {
+            return;
+        }
+        let pal = theme.palette();
+        let tcols = card_theme_cols(pal);
+        self.gp_dash_pen = GpPen::dotted(pal.dash_pen_argb, 1.2);
+        self.gp_grid_h_pen = GpPen::dotted(pal.grid_h_argb, 1.0);
+        self.gp_grid_v_pen = GpPen::dotted(pal.grid_v_argb, 1.0);
+        self.gp_peak_pens = [
+            GpPen::dotted(colorref_to_argb(0x52, tcols[0]), 1.0),
+            GpPen::dotted(colorref_to_argb(0x52, tcols[1]), 1.0),
+            GpPen::dotted(colorref_to_argb(0x52, tcols[2]), 1.0),
+            GpPen::dotted(colorref_to_argb(0x52, tcols[3]), 1.0),
+        ];
+        self.gp_tip_bg = GpBrush::solid(pal.tip_bg_argb);
+        self.gp_tip_border = GpPen::solid(pal.tip_border_argb, 1.0);
+        self.gp_dot_border = GpPen::solid(pal.dot_border_argb, 2.0);
+        self.gp_peak_border = GpPen::solid(pal.dot_border_argb, 1.3);
+        self.gp_dot_brushes = [
+            GpBrush::solid(colorref_to_argb(0xFF, tcols[0])),
+            GpBrush::solid(colorref_to_argb(0xFF, tcols[1])),
+            GpBrush::solid(colorref_to_argb(0xFF, tcols[2])),
+            GpBrush::solid(colorref_to_argb(0xFF, tcols[3])),
+        ];
+        self.gp_pin_lines = [
+            GpPen::solid(colorref_to_argb(0xD8, tcols[0]), 1.5),
+            GpPen::solid(colorref_to_argb(0xD8, tcols[1]), 1.5),
+            GpPen::solid(colorref_to_argb(0xD8, tcols[2]), 1.5),
+            GpPen::solid(colorref_to_argb(0xD8, tcols[3]), 1.5),
+        ];
+        self.gp_pin_halos = [
+            GpBrush::solid(colorref_to_argb(0x38, tcols[0])),
+            GpBrush::solid(colorref_to_argb(0x38, tcols[1])),
+            GpBrush::solid(colorref_to_argb(0x38, tcols[2])),
+            GpBrush::solid(colorref_to_argb(0x38, tcols[3])),
+        ];
+        self.gp_white_brush = GpBrush::solid(colorref_to_argb(0xFF, pal.card));
+        self.gp_core_hover_pen = GpPen::solid(colorref_to_argb(0xFF, tcols[0]), 1.6);
+        self.gp_card_hover_pen = GpPen::solid(colorref_to_argb(0x88, tcols[0]), 1.5);
+        self.applied_theme = theme;
+        self.dirty = true;
+    }
+
     pub unsafe fn paint(
         &mut self,
         target_hdc: HDC,
@@ -1023,6 +1137,7 @@ impl PerfPageRenderer {
         history: &VecDeque<PerfHistoryPoint>,
         procs: &[ProcessInfo],
     ) {
+        self.sync_theme_resources(ctx.theme);
         let aw = area.right - area.left;
         let ah = area.bottom - area.top;
         if aw <= 80 || ah <= 80 {
@@ -1138,6 +1253,34 @@ impl PerfPageRenderer {
                             None,
                             Some(&self.gp_card_hover_pen),
                         );
+                        let cue_local = self.overview_detail_rects[idx];
+                        if cue_local.right > cue_local.left {
+                            let shift = scale_dpi(2, ctx.dpi);
+                            let mut cue_client = offset_rect(cue_local, area.left, area.top);
+                            let erase_rc = RECT {
+                                left: cue_client.left - scale_dpi(2, ctx.dpi),
+                                top: cue_client.top,
+                                right: cue_client.right + shift + scale_dpi(4, ctx.dpi),
+                                bottom: cue_client.bottom,
+                            };
+                            let bg_br = CreateSolidBrush(self.overview_detail_bgs[idx]);
+                            FillRect(target_hdc, &erase_rc, bg_br);
+                            DeleteObject(bg_br as *mut c_void);
+                            cue_client.left += shift;
+                            cue_client.right += shift;
+                            let old_bk = SetBkMode(target_hdc, TRANSPARENT as i32);
+                            let pal = ctx.theme.palette();
+                            let tcols = card_theme_cols(pal);
+                            draw_line(
+                                target_hdc,
+                                ctx.font_l2,
+                                tcols[idx],
+                                ctx.lang.strings().perf_detail_btn,
+                                cue_client,
+                                DT_RIGHT,
+                            );
+                            SetBkMode(target_hdc, old_bk);
+                        }
                     }
                 }
             }
@@ -1241,8 +1384,11 @@ impl PerfPageRenderer {
         history: &VecDeque<PerfHistoryPoint>,
         procs: &[ProcessInfo],
     ) {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
+        let tcols = card_theme_cols(pal);
         let mem_dc = self.base_dc;
-        let bg_b = CreateSolidBrush(COL_BG);
+        let bg_b = CreateSolidBrush(pal.bg);
         let local = RECT {
             left: 0,
             top: 0,
@@ -1294,37 +1440,43 @@ impl PerfPageRenderer {
 
         let old_bk = SetBkMode(mem_dc, TRANSPARENT as i32);
 
-        // ===== 顶部清爽标题 + 唯一历史回溯微胶囊控制组 + Apple 连体分段滑块 =====
-        let seg_labels: [(&str, PerfViewMode); 5] = [
-            ("总览", PerfViewMode::Overview),
-            ("CPU", PerfViewMode::Detail(PerfDetailTab::Cpu)),
-            ("内存", PerfViewMode::Detail(PerfDetailTab::Memory)),
-            ("磁盘", PerfViewMode::Detail(PerfDetailTab::Disk)),
-            ("GPU", PerfViewMode::Detail(PerfDetailTab::Gpu)),
-        ];
+        // ===== 顶部清爽标题 + 右侧控件（总览显示分段滑块，详情页隐藏冗余分段栏，仅保留实时/回溯状态胶囊） =====
+        let is_overview = matches!(self.view_mode, PerfViewMode::Overview);
         let seg_pad = scale_dpi(3, d);
-        let seg_w_each = scale_dpi(54, d);
+        let seg_w_each = match ctx.lang {
+            Lang::ZhCn => scale_dpi(54, d),
+            Lang::EnUs => scale_dpi(62, d),
+        };
         let seg_total_w = seg_w_each * 5 + seg_pad * 2;
-        let seg_rc = RECT {
-            left: (aw - pad - seg_total_w).max(pad + scale_dpi(120, d)),
-            top: pad,
-            right: aw - pad,
-            bottom: pad + hdr_h,
+        let seg_rc = if is_overview {
+            RECT {
+                left: (aw - pad - seg_total_w).max(pad + scale_dpi(120, d)),
+                top: pad,
+                right: aw - pad,
+                bottom: pad + hdr_h,
+            }
+        } else {
+            RECT {
+                left: aw - pad,
+                top: pad,
+                right: aw - pad,
+                bottom: pad + hdr_h,
+            }
         };
 
         let page_title = match self.view_mode {
-            PerfViewMode::Overview => "性能监控",
-            PerfViewMode::Detail(PerfDetailTab::Cpu) => "性能监控 · CPU",
-            PerfViewMode::Detail(PerfDetailTab::Memory) => "性能监控 · 物理内存",
-            PerfViewMode::Detail(PerfDetailTab::Disk) => "性能监控 · 磁盘 I/O",
-            PerfViewMode::Detail(PerfDetailTab::Gpu) => "性能监控 · GPU 显卡",
+            PerfViewMode::Overview => s.perf_title,
+            PerfViewMode::Detail(PerfDetailTab::Cpu) => s.perf_title_cpu,
+            PerfViewMode::Detail(PerfDetailTab::Memory) => s.perf_title_mem,
+            PerfViewMode::Detail(PerfDetailTab::Disk) => s.perf_title_disk,
+            PerfViewMode::Detail(PerfDetailTab::Gpu) => s.perf_title_gpu,
         };
         let title_w = measure_text_width(mem_dc, ctx.font_l1, page_title) + scale_dpi(8, d);
         let title_r = (pad + title_w).min(seg_rc.left - scale_dpi(10, d));
         draw_line(
             mem_dc,
             ctx.font_l1,
-            COL_TEXT_PRIMARY,
+            pal.text_primary,
             page_title,
             RECT {
                 left: pad,
@@ -1335,75 +1487,142 @@ impl PerfPageRenderer {
             DT_LEFT,
         );
 
-        // 全屏唯一一处优雅回溯控制条（非锁定态时保持干净留白）
+        let status_slot = RECT {
+            left: title_r + scale_dpi(10, d),
+            top: pad,
+            right: if is_overview {
+                seg_rc.left - scale_dpi(10, d)
+            } else {
+                aw - pad
+            },
+            bottom: pad + hdr_h,
+        };
+
         if let Some(pidx) = pinned_idx {
             let slot_theme = match self.view_mode {
-                PerfViewMode::Detail(t) => CARD_THEME_COLS[t.index()],
+                PerfViewMode::Detail(t) => tcols[t.index()],
                 PerfViewMode::Overview => {
-                    CARD_THEME_COLS[self.pinned_overview_slot.unwrap_or(0).min(3)]
+                    tcols[self.pinned_overview_slot.unwrap_or(0).min(3)]
                 }
             };
             self.paint_top_history_control_bar(
                 mem_dc,
-                RECT {
-                    left: title_r + scale_dpi(10, d),
-                    top: pad,
-                    right: seg_rc.left - scale_dpi(10, d),
-                    bottom: pad + hdr_h,
-                },
+                status_slot,
                 pidx,
                 history,
                 slot_theme,
                 ctx,
             );
-        }
-
-        // Apple 连体分段灰槽 + 带微阴影纯白滑块
-        draw_round_rect(
-            mem_dc,
-            seg_rc.left as f32 + 0.5,
-            seg_rc.top as f32 + 0.5,
-            (seg_rc.right - seg_rc.left) as f32 - 1.0,
-            (seg_rc.bottom - seg_rc.top) as f32 - 1.0,
-            scale_dpi(9, d) as f32,
-            Some(colorref_to_argb(0xFF, COL_SEG_TRACK)),
-            Some((colorref_to_argb(0xFF, rgb(0xD8, 0xDD, 0xE6)), 1.0)),
-        );
-        let inner_w = (seg_rc.right - seg_rc.left - seg_pad * 2).max(50);
-        let each_w = inner_w / 5;
-        for (i, &(lbl, mode)) in seg_labels.iter().enumerate() {
-            let sl = seg_rc.left + seg_pad + i as i32 * each_w;
-            let sr = if i == 4 {
-                seg_rc.right - seg_pad
-            } else {
-                sl + each_w
+        } else if !is_overview && status_slot.right > status_slot.left + scale_dpi(70, d) {
+            // 详情页非锁定态：右侧显示克制的「● 实时采集中」胶囊，消除重复分段导航栏
+            let live_lbl = s.perf_live_status;
+            let dot_sz = scale_dpi(7, d);
+            let pad_l = scale_dpi(10, d);
+            let pad_r = scale_dpi(12, d);
+            let lbl_w = measure_text_width(mem_dc, ctx.font_l3, live_lbl);
+            let pill_h = scale_dpi(26, d).min(hdr_h);
+            let pill_w = (pad_l + dot_sz + scale_dpi(6, d) + lbl_w + pad_r)
+                .min(status_slot.right - status_slot.left);
+            let pill_y = status_slot.top + ((status_slot.bottom - status_slot.top) - pill_h) / 2;
+            let pill_rc = RECT {
+                left: status_slot.right - pill_w,
+                top: pill_y,
+                right: status_slot.right,
+                bottom: pill_y + pill_h,
             };
-            let btn_rc = RECT {
-                left: sl,
-                top: seg_rc.top + seg_pad,
-                right: sr,
-                bottom: seg_rc.bottom - seg_pad,
-            };
-            self.seg_btns_local[i] = (btn_rc, mode);
-            let active = self.view_mode == mode;
-            if active {
-                draw_segment_thumb(
-                    mem_dc,
-                    btn_rc.left as f32 + 0.5,
-                    btn_rc.top as f32 + 0.5,
-                    (btn_rc.right - btn_rc.left) as f32 - 1.0,
-                    (btn_rc.bottom - btn_rc.top) as f32 - 1.0,
-                    scale_dpi(6, d) as f32,
-                );
-            }
+            draw_round_rect(
+                mem_dc,
+                pill_rc.left as f32 + 0.5,
+                pill_rc.top as f32 + 0.5,
+                (pill_rc.right - pill_rc.left) as f32 - 1.0,
+                (pill_rc.bottom - pill_rc.top) as f32 - 1.0,
+                (pill_h as f32) * 0.5,
+                Some(colorref_to_argb(0xFF, pal.bg_surface_subtle)),
+                Some((colorref_to_argb(0xFF, pal.border_default), 1.0)),
+            );
+            let live_brush = GpBrush::solid(colorref_to_argb(0xFF, pal.accent_disk));
+            fill_circle_cached(
+                mem_dc,
+                (pill_rc.left + pad_l) as f32 + (dot_sz as f32) * 0.5,
+                pill_rc.top as f32 + (pill_h as f32) * 0.5,
+                dot_sz as f32,
+                &live_brush,
+                None,
+            );
             draw_line(
                 mem_dc,
-                ctx.font_l2,
-                if active { COL_TEXT_PRIMARY } else { COL_TEXT_DESC },
-                lbl,
-                btn_rc,
-                DT_CENTER,
+                ctx.font_l3,
+                pal.text_secondary,
+                live_lbl,
+                RECT {
+                    left: pill_rc.left + pad_l + dot_sz + scale_dpi(6, d),
+                    top: pill_rc.top,
+                    right: pill_rc.right - pad_r,
+                    bottom: pill_rc.bottom,
+                },
+                DT_LEFT,
             );
+        }
+
+        if is_overview {
+            let seg_labels: [(&str, PerfViewMode); 5] = [
+                (s.perf_seg_labels[0], PerfViewMode::Overview),
+                (s.perf_seg_labels[1], PerfViewMode::Detail(PerfDetailTab::Cpu)),
+                (s.perf_seg_labels[2], PerfViewMode::Detail(PerfDetailTab::Memory)),
+                (s.perf_seg_labels[3], PerfViewMode::Detail(PerfDetailTab::Disk)),
+                (s.perf_seg_labels[4], PerfViewMode::Detail(PerfDetailTab::Gpu)),
+            ];
+            draw_round_rect(
+                mem_dc,
+                seg_rc.left as f32 + 0.5,
+                seg_rc.top as f32 + 0.5,
+                (seg_rc.right - seg_rc.left) as f32 - 1.0,
+                (seg_rc.bottom - seg_rc.top) as f32 - 1.0,
+                scale_dpi(9, d) as f32,
+                Some(colorref_to_argb(0xFF, pal.seg_track)),
+                Some((colorref_to_argb(0xFF, pal.seg_border), 1.0)),
+            );
+            let inner_w = (seg_rc.right - seg_rc.left - seg_pad * 2).max(50);
+            let each_w = inner_w / 5;
+            for (i, &(lbl, mode)) in seg_labels.iter().enumerate() {
+                let sl = seg_rc.left + seg_pad + i as i32 * each_w;
+                let sr = if i == 4 {
+                    seg_rc.right - seg_pad
+                } else {
+                    sl + each_w
+                };
+                let btn_rc = RECT {
+                    left: sl,
+                    top: seg_rc.top + seg_pad,
+                    right: sr,
+                    bottom: seg_rc.bottom - seg_pad,
+                };
+                self.seg_btns_local[i] = (btn_rc, mode);
+                let active = self.view_mode == mode;
+                if active {
+                    draw_segment_thumb(
+                        mem_dc,
+                        btn_rc.left as f32 + 0.5,
+                        btn_rc.top as f32 + 0.5,
+                        (btn_rc.right - btn_rc.left) as f32 - 1.0,
+                        (btn_rc.bottom - btn_rc.top) as f32 - 1.0,
+                        scale_dpi(6, d) as f32,
+                        colorref_to_argb(0xFF, pal.seg_thumb),
+                        pal.seg_thumb_border_argb,
+                        pal.is_dark,
+                    );
+                }
+                draw_line(
+                    mem_dc,
+                    ctx.font_l2,
+                    if active { pal.text_primary } else { pal.text_desc },
+                    lbl,
+                    btn_rc,
+                    DT_CENTER,
+                );
+            }
+        } else {
+            self.seg_btns_local = [(empty_rect(), PerfViewMode::Overview); 5];
         }
 
         let body_top = pad + hdr_h + scale_dpi(12, d);
@@ -1449,15 +1668,16 @@ impl PerfPageRenderer {
         if avail_w < scale_dpi(180, ctx.dpi) {
             return;
         }
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
         let d = ctx.dpi;
         let hms = &history[pidx].hms;
         let can_prev = pidx > 0;
         let can_next = pidx + 1 < history.len();
 
-        let full_lbl = format!("历史快照 {hms}");
+        let full_lbl = format!("{} {hms}", s.hist_snapshot_prefix);
         let compact_lbl = hms.clone();
 
-        // 先尝试完整文案；窄窗自动收紧为紧凑微胶囊避免与右侧分段器碰撞
         let pill_h = scale_dpi(26, d);
         let pill_y = slot.top + ((slot.bottom - slot.top) - pill_h) / 2;
         let dot_sz = scale_dpi(7, d);
@@ -1466,9 +1686,9 @@ impl PerfPageRenderer {
         let sep_w = scale_dpi(12, d);
         let gap = scale_dpi(4, d);
 
-        let full_prev = "‹ 上一帧";
-        let full_next = "下一帧 ›";
-        let full_live = "回到实时 ✕";
+        let full_prev = s.hist_prev;
+        let full_next = s.hist_next;
+        let full_live = s.hist_live;
 
         let w_lbl_full = measure_text_width(hdc, ctx.font_l3, &full_lbl);
         let w_prev_full = measure_text_width(hdc, ctx.font_l3, full_prev) + scale_dpi(12, d);
@@ -1492,8 +1712,8 @@ impl PerfPageRenderer {
                 let w_l = measure_text_width(hdc, ctx.font_l3, &compact_lbl);
                 let w_p = scale_dpi(22, d);
                 let w_n = scale_dpi(22, d);
-                let w_lv = measure_text_width(hdc, ctx.font_l3, "实时 ✕") + scale_dpi(12, d);
-                (compact_lbl, "‹", "›", "实时 ✕", w_l, w_p, w_n, w_lv)
+                let w_lv = measure_text_width(hdc, ctx.font_l3, s.hist_live_short) + scale_dpi(12, d);
+                (compact_lbl, "‹", "›", s.hist_live_short, w_l, w_p, w_n, w_lv)
             };
 
         let bar_w = (pad_l + dot_sz + scale_dpi(6, d) + w_lbl + sep_w + w_prev + gap + w_next + gap + w_live + pad_r)
@@ -1506,7 +1726,7 @@ impl PerfPageRenderer {
             bottom: pill_y + pill_h,
         };
 
-        // 柔和微投影纯白控制条底胶囊
+        // 柔和微投影控制条底胶囊
         draw_elevated_card(
             hdc,
             bar_rc.left as f32 + 0.5,
@@ -1514,8 +1734,9 @@ impl PerfPageRenderer {
             (bar_rc.right - bar_rc.left) as f32 - 1.0,
             (bar_rc.bottom - bar_rc.top) as f32 - 1.0,
             (pill_h as f32) * 0.5,
-            colorref_to_argb(0xFF, COL_CARD),
-            Some((colorref_to_argb(0xFF, COL_PIN_BORDER), 1.0)),
+            colorref_to_argb(0xFF, pal.card),
+            Some((colorref_to_argb(0xFF, pal.pin_border), 1.0)),
+            pal.is_dark,
         );
 
         // 主题色实心状态小圆点 + 时间文字
@@ -1539,7 +1760,7 @@ impl PerfPageRenderer {
         draw_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_PRIMARY,
+            pal.text_primary,
             &lbl_txt,
             RECT {
                 left: lbl_l,
@@ -1576,13 +1797,13 @@ impl PerfPageRenderer {
             (prev_rc.right - prev_rc.left) as f32 - 1.0,
             (prev_rc.bottom - prev_rc.top) as f32 - 1.0,
             btn_rad,
-            Some(colorref_to_argb(0xFF, COL_NEUTRAL_PILL_BG)),
+            Some(colorref_to_argb(0xFF, pal.neutral_pill_bg)),
             None,
         );
         draw_line(
             hdc,
             ctx.font_l3,
-            if can_prev { COL_TEXT_DESC } else { COL_TEXT_FAINT },
+            if can_prev { pal.text_desc } else { pal.text_faint },
             prev_txt,
             prev_rc,
             DT_CENTER,
@@ -1606,13 +1827,13 @@ impl PerfPageRenderer {
             (next_rc.right - next_rc.left) as f32 - 1.0,
             (next_rc.bottom - next_rc.top) as f32 - 1.0,
             btn_rad,
-            Some(colorref_to_argb(0xFF, COL_NEUTRAL_PILL_BG)),
+            Some(colorref_to_argb(0xFF, pal.neutral_pill_bg)),
             None,
         );
         draw_line(
             hdc,
             ctx.font_l3,
-            if can_next { COL_TEXT_DESC } else { COL_TEXT_FAINT },
+            if can_next { pal.text_desc } else { pal.text_faint },
             next_txt,
             next_rc,
             DT_CENTER,
@@ -1664,6 +1885,9 @@ impl PerfPageRenderer {
         procs: &[ProcessInfo],
         pinned_idx: Option<usize>,
     ) {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
+        let tcols = card_theme_cols(pal);
         let d = ctx.dpi;
         let gap = scale_dpi(14, d);
         let avail_w = (body.right - body.left - gap).max(200);
@@ -1708,24 +1932,29 @@ impl PerfPageRenderer {
         let cpu_top3 = collect_top_cpu(procs, 3);
         let mem_top3 = collect_top_mem(procs, 3);
         let disk_top3 = collect_top_disk(procs, 3);
-        let gpu_top3 = collect_top_gpu(procs, 3);
+        let gpu_top3 = collect_top_gpu(procs, 3, ctx.lang);
 
         // 1. CPU 卡片
         let cpu_lvl = cpu_load_level(perf.cpu_percent, perf.cpu_temp_c);
         let mut cpu_chips: Vec<KpiChip> = Vec::with_capacity(4);
-        if let Some(status_chip) = load_status_chip(cpu_lvl, perf.cpu_temp_c.map(|t| t > 85.0).unwrap_or(false)) {
+        if let Some(status_chip) = load_status_chip(
+            cpu_lvl,
+            perf.cpu_temp_c.map(|t| t > 85.0).unwrap_or(false),
+            pal,
+            ctx.lang,
+        ) {
             cpu_chips.push(status_chip);
         }
         if let Some(ghz) = perf.cpu_freq_ghz.or(perf.cpu_base_ghz) {
             cpu_chips.push(KpiChip {
                 text: format!("{:.2} GHz", ghz),
-                bg: COL_NEUTRAL_PILL_BG,
-                border: COL_NEUTRAL_PILL_BD,
-                text_col: COL_TEXT_PRIMARY,
+                bg: pal.neutral_pill_bg,
+                border: pal.neutral_pill_bd,
+                text_col: pal.text_primary,
             });
         }
         if let Some(t) = perf.cpu_temp_c {
-            let (bg, border, text_col) = thermal_pill_colors(t);
+            let (bg, border, text_col) = thermal_pill_colors(t, pal);
             cpu_chips.push(KpiChip {
                 text: format!("{:.0}°C", t),
                 bg,
@@ -1736,19 +1965,26 @@ impl PerfPageRenderer {
         if let Some(w) = perf.cpu_power_w {
             cpu_chips.push(KpiChip {
                 text: format!("{:.0} W", w),
-                bg: COL_POWER_PILL_BG,
-                border: COL_POWER_PILL_BD,
-                text_col: COL_POWER_PILL_FG,
+                bg: pal.power_pill_bg,
+                border: pal.power_pill_bd,
+                text_col: pal.power_pill_fg,
             });
         }
-        let core_str = if perf.p_cores > 0 && perf.e_cores > 0 {
-            format!("{}P+{}E ({}线程)  •  详情 ›", perf.p_cores, perf.e_cores, perf.logical_cpus)
-        } else {
-            format!(
-                "{}核 / {}线程  •  详情 ›",
-                perf.physical_cores.max(1),
-                perf.logical_cpus
-            )
+        let core_str = match ctx.lang {
+            Lang::ZhCn => {
+                if perf.p_cores > 0 && perf.e_cores > 0 {
+                    format!("{}P+{}E ({}线程)", perf.p_cores, perf.e_cores, perf.logical_cpus)
+                } else {
+                    format!("{}核 / {}线程", perf.physical_cores.max(1), perf.logical_cpus)
+                }
+            }
+            Lang::EnUs => {
+                if perf.p_cores > 0 && perf.e_cores > 0 {
+                    format!("{}P+{}E ({}T)", perf.p_cores, perf.e_cores, perf.logical_cpus)
+                } else {
+                    format!("{}C / {}T", perf.physical_cores.max(1), perf.logical_cpus)
+                }
+            }
         };
         let cpu_pawnio_mode = if perf.cpu_temp_c.is_none() {
             Some(perf.pawnio_status)
@@ -1770,7 +2006,7 @@ impl PerfPageRenderer {
             100.0,
             "100%",
             "50%",
-            COL_APPLE_BLUE,
+            tcols[0],
             cpu_lvl,
             &cpu_top3,
             None,
@@ -1791,31 +2027,35 @@ impl PerfPageRenderer {
             0.0
         };
         let mut mem_chips: Vec<KpiChip> = Vec::with_capacity(2);
-        if let Some(status_chip) = load_status_chip(mem_lvl, false) {
+        if let Some(status_chip) = load_status_chip(mem_lvl, false, pal, ctx.lang) {
             mem_chips.push(status_chip);
         }
         mem_chips.push(KpiChip {
             text: format!("{}%", perf.mem_load_percent),
-            bg: COL_PURPLE_PILL_BG,
-            border: COL_PURPLE_PILL_BD,
-            text_col: COL_APPLE_PURPLE,
+            bg: pal.purple_pill_bg,
+            border: pal.purple_pill_bd,
+            text_col: tcols[1],
         });
+        let mem_sub = match ctx.lang {
+            Lang::ZhCn => format!("可用 {:.1} GB  •  已提交 {:.1}/{:.1} GB", avail_gb, commit_u, commit_l),
+            Lang::EnUs => format!("Avail {:.1} GB  •  Commit {:.1}/{:.1} GB", avail_gb, commit_u, commit_l),
+        };
         let mem_vals: Vec<f64> = history.iter().map(|h| h.mem_pct as f64).collect();
         self.paint_overview_card_base(
             mem_dc,
             1,
             card_rects[1],
             ctx,
-            "物理内存",
+            s.perf_mem_title,
             &format!("{:.1} / {:.1} GB", used_gb, total_gb),
             &mem_chips,
-            &format!("可用 {:.1} GB  •  已提交 {:.1}/{:.1} GB  •  详情 ›", avail_gb, commit_u, commit_l),
+            &mem_sub,
             None,
             &mem_vals,
             100.0,
             "100%",
             "50%",
-            COL_APPLE_PURPLE,
+            tcols[1],
             mem_lvl,
             &mem_top3,
             Some(commit_ratio),
@@ -1829,24 +2069,28 @@ impl PerfPageRenderer {
         let disk_peak = disk_vals.iter().copied().fold(5.0f64, f64::max).max(5.0);
         let disk_max = (disk_peak * 1.2).ceil();
         let mut disk_chips: Vec<KpiChip> = Vec::new();
-        if let Some(status_chip) = load_status_chip(disk_lvl, false) {
+        if let Some(status_chip) = load_status_chip(disk_lvl, false, pal, ctx.lang) {
             disk_chips.push(status_chip);
         }
+        let disk_sub = match ctx.lang {
+            Lang::ZhCn => format!("全进程实时读写  •  量程 {:.0} MB/s", disk_max),
+            Lang::EnUs => format!("All-process R/W  •  Scale {:.0} MB/s", disk_max),
+        };
         self.paint_overview_card_base(
             mem_dc,
             2,
             card_rects[2],
             ctx,
-            "磁盘 I/O",
+            s.perf_disk_title,
             &format_disk_rate(perf.disk_total_bytes_per_sec),
             &disk_chips,
-            &format!("全进程实时读写  •  量程 {:.0} MB/s  •  详情 ›", disk_max),
+            &disk_sub,
             None,
             &disk_vals,
             disk_max,
             &format!("{:.0}M/s", disk_max),
             &format!("{:.0}M", disk_max * 0.5),
-            COL_APPLE_GREEN,
+            tcols[2],
             disk_lvl,
             &disk_top3,
             None,
@@ -1861,11 +2105,16 @@ impl PerfPageRenderer {
             None => "--".to_owned(),
         };
         let mut gpu_chips: Vec<KpiChip> = Vec::with_capacity(4);
-        if let Some(status_chip) = load_status_chip(gpu_lvl, perf.gpu_temp_c.map(|t| t > 85.0).unwrap_or(false)) {
+        if let Some(status_chip) = load_status_chip(
+            gpu_lvl,
+            perf.gpu_temp_c.map(|t| t > 85.0).unwrap_or(false),
+            pal,
+            ctx.lang,
+        ) {
             gpu_chips.push(status_chip);
         }
         if let Some(t) = perf.gpu_temp_c {
-            let (bg, border, text_col) = thermal_pill_colors(t);
+            let (bg, border, text_col) = thermal_pill_colors(t, pal);
             gpu_chips.push(KpiChip {
                 text: format!("{:.0}°C", t),
                 bg,
@@ -1876,27 +2125,40 @@ impl PerfPageRenderer {
         if let Some(w) = perf.gpu_power_w {
             gpu_chips.push(KpiChip {
                 text: format!("{:.0} W", w),
-                bg: COL_POWER_PILL_BG,
-                border: COL_POWER_PILL_BD,
-                text_col: COL_POWER_PILL_FG,
+                bg: pal.power_pill_bg,
+                border: pal.power_pill_bd,
+                text_col: pal.power_pill_fg,
             });
         }
         if let Some(c) = perf.gpu_clock_mhz {
             gpu_chips.push(KpiChip {
                 text: format!("{c} MHz"),
-                bg: COL_NEUTRAL_PILL_BG,
-                border: COL_NEUTRAL_PILL_BD,
-                text_col: COL_TEXT_PRIMARY,
+                bg: pal.neutral_pill_bg,
+                border: pal.neutral_pill_bd,
+                text_col: pal.text_primary,
             });
         }
         let vram_u = perf.gpu_vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
         let vram_t = perf.gpu_vram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-        let vram_sub = if vram_t > 0.05 {
-            format!("专用显存 {:.1} / {:.1} GB  •  详情 ›", vram_u, vram_t)
-        } else if vram_u > 0.01 {
-            format!("显存占用 {:.1} GB  •  详情 ›", vram_u)
-        } else {
-            "显存 / 共享内存自动调度  •  详情 ›".to_owned()
+        let vram_sub = match ctx.lang {
+            Lang::ZhCn => {
+                if vram_t > 0.05 {
+                    format!("专用显存 {:.1} / {:.1} GB", vram_u, vram_t)
+                } else if vram_u > 0.01 {
+                    format!("显存占用 {:.1} GB", vram_u)
+                } else {
+                    "显存 / 共享内存自动调度".to_owned()
+                }
+            }
+            Lang::EnUs => {
+                if vram_t > 0.05 {
+                    format!("Dedicated VRAM {:.1} / {:.1} GB", vram_u, vram_t)
+                } else if vram_u > 0.01 {
+                    format!("VRAM {:.1} GB", vram_u)
+                } else {
+                    s.perf_vram_auto.to_owned()
+                }
+            }
         };
         let gpu_vals: Vec<f64> = history.iter().map(|h| h.gpu_pct as f64).collect();
         let gpu_title = if perf.gpu_name.is_empty() {
@@ -1918,7 +2180,7 @@ impl PerfPageRenderer {
             100.0,
             "100%",
             "50%",
-            COL_APPLE_ORANGE,
+            tcols[3],
             gpu_lvl,
             &gpu_top3,
             None,
@@ -1972,6 +2234,9 @@ impl PerfPageRenderer {
         perf: &SystemPerfStats,
         history: &VecDeque<PerfHistoryPoint>,
     ) {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
+        let tcols = card_theme_cols(pal);
         let d = ctx.dpi;
         let back_h = scale_dpi(32, d);
         let back_rc = RECT {
@@ -1987,14 +2252,15 @@ impl PerfPageRenderer {
             (back_rc.right - back_rc.left) as f32 - 1.0,
             (back_rc.bottom - back_rc.top) as f32 - 1.0,
             scale_dpi(9, d) as f32,
-            colorref_to_argb(0xFF, COL_CARD),
-            Some((colorref_to_argb(0xFF, COL_BORDER), 1.0)),
+            colorref_to_argb(0xFF, pal.card),
+            Some((colorref_to_argb(0xFF, pal.border), 1.0)),
+            pal.is_dark,
         );
         draw_line(
             hdc,
             ctx.font_l2,
-            COL_APPLE_BLUE,
-            "← 返回总览",
+            pal.blue,
+            s.perf_back_overview,
             RECT {
                 left: back_rc.left + scale_dpi(12, d),
                 top: back_rc.top,
@@ -2027,7 +2293,10 @@ impl PerfPageRenderer {
             (Some(t), Some(w)) => format!("{:.0}°C · {:.0}W", t, w),
             (Some(t), None) => format!("{:.0}°C", t),
             (None, Some(w)) => format!("{:.0}W", w),
-            (None, None) => format!("{}核/{}线", perf.physical_cores.max(1), perf.logical_cpus),
+            (None, None) => match ctx.lang {
+                Lang::ZhCn => format!("{}核/{}线", perf.physical_cores.max(1), perf.logical_cpus),
+                Lang::EnUs => format!("{}C/{}T", perf.physical_cores.max(1), perf.logical_cpus),
+            },
         };
 
         let gpu_l1 = match (perf.gpu_util_percent, perf.gpu_temp_c) {
@@ -2043,9 +2312,12 @@ impl PerfPageRenderer {
             (None, None) => {
                 let vt = perf.gpu_vram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                 if vt > 0.05 {
-                    format!("{:.1} GB 显存", vt)
+                    match ctx.lang {
+                        Lang::ZhCn => format!("{:.1} GB 显存", vt),
+                        Lang::EnUs => format!("{:.1} GB VRAM", vt),
+                    }
                 } else {
-                    "显卡监控".to_owned()
+                    s.perf_gpu_monitor.to_owned()
                 }
             }
         };
@@ -2057,25 +2329,29 @@ impl PerfPageRenderer {
             gpu_load_level(perf.gpu_util_percent, perf.gpu_temp_c),
         ];
 
+        let mem_total_str = match ctx.lang {
+            Lang::ZhCn => format!("共 {:.1} GB", total_gb),
+            Lang::EnUs => format!("Total {:.1} GB", total_gb),
+        };
         let thumbs: [(&str, String, String, &[f64], f64, u32); 4] = [
-            ("CPU", cpu_l1, cpu_l2, &cpu_vals, 100.0, COL_APPLE_BLUE),
+            ("CPU", cpu_l1, cpu_l2, &cpu_vals, 100.0, tcols[0]),
             (
-                "物理内存",
+                s.perf_mem_title,
                 format!("{}% · {:.1}G", perf.mem_load_percent, used_gb),
-                format!("共 {:.1} GB", total_gb),
+                mem_total_str,
                 &mem_vals,
                 100.0,
-                COL_APPLE_PURPLE,
+                tcols[1],
             ),
             (
-                "磁盘 I/O",
+                s.perf_disk_title,
                 format_disk_rate(perf.disk_total_bytes_per_sec),
-                "实时总吞吐".to_owned(),
+                s.perf_disk_live_sub.to_owned(),
                 &disk_vals,
                 disk_max,
-                COL_APPLE_GREEN,
+                tcols[2],
             ),
-            ("GPU", gpu_l1, gpu_l2, &gpu_vals, 100.0, COL_APPLE_ORANGE),
+            ("GPU", gpu_l1, gpu_l2, &gpu_vals, 100.0, tcols[3]),
         ];
 
         for (idx, (title, line1, line2, series, max_y, theme)) in thumbs.iter().enumerate() {
@@ -2089,7 +2365,7 @@ impl PerfPageRenderer {
             self.thumb_cards_local[idx] = rc;
             let active = active_tab.index() == idx;
             let (surf_bg, surf_bd, accent_col, status_hint) =
-                load_level_surface(levels[idx], *theme);
+                load_level_surface(levels[idx], *theme, pal, ctx.lang);
             let (bd_col, bd_w) = if active {
                 (accent_col, 1.6)
             } else {
@@ -2105,6 +2381,7 @@ impl PerfPageRenderer {
                 scale_dpi(10, d) as f32,
                 colorref_to_argb(0xFF, surf_bg),
                 Some((colorref_to_argb(0xFF, bd_col), bd_w)),
+                pal.is_dark,
             );
 
             let px = scale_dpi(8, d);
@@ -2117,7 +2394,7 @@ impl PerfPageRenderer {
                 right: rc.left + px + spark_w,
                 bottom: spark_y + spark_h,
             };
-            paint_mini_sparkline(hdc, spark_rc, series, *max_y, accent_col, true);
+            paint_mini_sparkline(hdc, spark_rc, series, *max_y, accent_col, true, pal);
 
             let tx = spark_rc.right + scale_dpi(8, d);
             let tr = rc.right - scale_dpi(8, d);
@@ -2129,7 +2406,7 @@ impl PerfPageRenderer {
                 if active || levels[idx] != LoadLevel::Normal {
                     accent_col
                 } else {
-                    COL_TEXT_PRIMARY
+                    pal.text_primary
                 },
                 title,
                 RECT {
@@ -2143,7 +2420,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l3,
-                COL_TEXT_PRIMARY,
+                pal.text_primary,
                 line1,
                 RECT {
                     left: tx,
@@ -2164,7 +2441,7 @@ impl PerfPageRenderer {
                 if status_hint.is_some() {
                     accent_col
                 } else {
-                    COL_TEXT_MUTED
+                    pal.text_muted
                 },
                 &sub_line,
                 RECT {
@@ -2190,6 +2467,9 @@ impl PerfPageRenderer {
         procs: &[ProcessInfo],
         pinned_idx: Option<usize>,
     ) {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
+        let tcols = card_theme_cols(pal);
         let d = ctx.dpi;
         draw_elevated_card(
             hdc,
@@ -2198,8 +2478,9 @@ impl PerfPageRenderer {
             (rc.right - rc.left) as f32 - 1.0,
             (rc.bottom - rc.top) as f32 - 1.0,
             scale_dpi(12, d) as f32,
-            colorref_to_argb(0xFF, COL_CARD),
-            Some((colorref_to_argb(0xFF, COL_BORDER), 1.0)),
+            colorref_to_argb(0xFF, pal.card),
+            Some((colorref_to_argb(0xFF, pal.border), 1.0)),
+            pal.is_dark,
         );
 
         let px = scale_dpi(18, d);
@@ -2207,7 +2488,7 @@ impl PerfPageRenderer {
         let inner_l = rc.left + px;
         let inner_r = rc.right - px;
         let inner_w = (inner_r - inner_l).max(160);
-        let theme = CARD_THEME_COLS[tab.index()];
+        let theme = tcols[tab.index()];
         let pinned_pt = pinned_idx.and_then(|i| history.get(i));
 
         // ===== 1. 顶部标题 + 完整硬件型号名称 =====
@@ -2215,20 +2496,23 @@ impl PerfPageRenderer {
             PerfDetailTab::Cpu => (
                 "CPU",
                 if perf.cpu_name.is_empty() {
-                    format!("{} 核 / {} 逻辑处理器", perf.physical_cores.max(1), perf.logical_cpus)
+                    match ctx.lang {
+                        Lang::ZhCn => format!("{} 核 / {} 逻辑处理器", perf.physical_cores.max(1), perf.logical_cpus),
+                        Lang::EnUs => format!("{} Cores / {} Logical CPUs", perf.physical_cores.max(1), perf.logical_cpus),
+                    }
                 } else {
                     perf.cpu_name.clone()
                 },
             ),
             PerfDetailTab::Memory => {
                 let total_gb = perf.mem_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                ("物理内存", format!("{:.1} GB 系统内存", total_gb))
+                (s.perf_mem_title, format!("{:.1} GB {}", total_gb, s.perf_mem_sub_suffix))
             }
-            PerfDetailTab::Disk => ("磁盘 I/O", "全进程实时读写吞吐监控".to_owned()),
+            PerfDetailTab::Disk => (s.perf_disk_title, s.perf_disk_sub_name.to_owned()),
             PerfDetailTab::Gpu => (
                 "GPU",
                 if perf.gpu_name.is_empty() {
-                    "图形处理器".to_owned()
+                    s.perf_gpu_fallback_title.to_owned()
                 } else {
                     perf.gpu_name.clone()
                 },
@@ -2239,7 +2523,7 @@ impl PerfPageRenderer {
         draw_line(
             hdc,
             ctx.font_l1,
-            COL_TEXT_PRIMARY,
+            pal.text_primary,
             big_title,
             RECT {
                 left: inner_l,
@@ -2252,7 +2536,7 @@ impl PerfPageRenderer {
         draw_line(
             hdc,
             ctx.font_l2,
-            COL_TEXT_DESC,
+            pal.text_desc,
             &hw_model,
             RECT {
                 left: inner_l + title_w + scale_dpi(8, d),
@@ -2263,7 +2547,7 @@ impl PerfPageRenderer {
             DT_RIGHT,
         );
 
-        // ===== 2. 清爽副行（彻底移除重复蓝字提示；CPU 页保留连体分段切换与 PawnIO 配置） =====
+        // ===== 2. 清爽副行 =====
         let sub_top = rc.top + py + scale_dpi(26, d);
         let sub_h = scale_dpi(26, d);
         if tab == PerfDetailTab::Cpu {
@@ -2281,8 +2565,8 @@ impl PerfPageRenderer {
                 (track_rc.right - track_rc.left) as f32 - 1.0,
                 (track_rc.bottom - track_rc.top) as f32 - 1.0,
                 scale_dpi(8, d) as f32,
-                Some(colorref_to_argb(0xFF, COL_SEG_TRACK)),
-                Some((colorref_to_argb(0xFF, rgb(0xD8, 0xDD, 0xE6)), 1.0)),
+                Some(colorref_to_argb(0xFF, pal.seg_track)),
+                Some((colorref_to_argb(0xFF, pal.seg_border), 1.0)),
             );
             let sp = scale_dpi(3, d);
             let w0 = ((mode_track_w - sp * 2) * 42) / 100;
@@ -2299,9 +2583,9 @@ impl PerfPageRenderer {
                 bottom: track_rc.bottom - sp,
             };
             self.cpu_mode_btns_local = [(b0, CpuChartMode::Overall), (b1, CpuChartMode::LogicalCores)];
-            let core_btn_lbl = format!("逻辑核心 ({})", perf.logical_cpus);
+            let core_btn_lbl = format!("{} ({})", s.perf_cpu_cores, perf.logical_cpus);
             for (brc, mode, lbl) in [
-                (b0, CpuChartMode::Overall, "总体图"),
+                (b0, CpuChartMode::Overall, s.perf_cpu_overall),
                 (b1, CpuChartMode::LogicalCores, core_btn_lbl.as_str()),
             ] {
                 let act = self.cpu_chart_mode == mode;
@@ -2313,12 +2597,15 @@ impl PerfPageRenderer {
                         (brc.right - brc.left) as f32 - 1.0,
                         (brc.bottom - brc.top) as f32 - 1.0,
                         scale_dpi(5, d) as f32,
+                        colorref_to_argb(0xFF, pal.seg_thumb),
+                        pal.seg_thumb_border_argb,
+                        pal.is_dark,
                     );
                 }
                 draw_line(
                     hdc,
                     ctx.font_l3,
-                    if act { COL_TEXT_PRIMARY } else { COL_TEXT_DESC },
+                    if act { pal.text_primary } else { pal.text_desc },
                     lbl,
                     brc,
                     DT_CENTER,
@@ -2335,50 +2622,45 @@ impl PerfPageRenderer {
                     perf.pawnio_status,
                     ctx,
                 );
-            } else {
-                let cpu_lvl = cpu_load_level(perf.cpu_percent, perf.cpu_temp_c);
-                let live_hint = match (perf.cpu_temp_c, perf.cpu_power_w) {
-                    (Some(t), Some(w)) => format!("封装 {:.0}°C · {:.1} W  ·  点击曲线可回溯任意时刻", t, w),
-                    (Some(t), None) => format!("封装 {:.0}°C  ·  点击曲线可回溯任意时刻", t),
-                    _ => "点击曲线任意时刻可固定指针回溯".to_owned(),
-                };
-                let (_, _, hint_accent, _) = load_level_surface(cpu_lvl, COL_TEXT_MUTED);
-                draw_line(
-                    hdc,
-                    ctx.font_l3,
-                    if cpu_lvl != LoadLevel::Normal {
-                        hint_accent
-                    } else {
-                        COL_TEXT_MUTED
-                    },
-                    &live_hint,
-                    RECT {
-                        left: track_rc.right + scale_dpi(12, d),
-                        top: sub_top,
-                        right: inner_r,
-                        bottom: sub_top + sub_h,
-                    },
-                    DT_RIGHT,
-                );
             }
         } else {
             let sub_desc = match tab {
                 PerfDetailTab::Memory => {
                     let u = perf.mem_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                     let t = perf.mem_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                    format!("当前占用 {:.1} / {:.1} GB ({}%)  ·  5 分钟历史曲线", u, t, perf.mem_load_percent)
+                    match ctx.lang {
+                        Lang::ZhCn => format!("当前占用 {:.1} / {:.1} GB ({}%)  ·  5 分钟历史曲线", u, t, perf.mem_load_percent),
+                        Lang::EnUs => format!("In use {:.1} / {:.1} GB ({}%)  ·  5-Min History", u, t, perf.mem_load_percent),
+                    }
                 }
-                PerfDetailTab::Disk => format!(
-                    "当前总读写吞吐 {}  ·  5 分钟历史曲线",
-                    format_disk_rate(perf.disk_total_bytes_per_sec)
-                ),
+                PerfDetailTab::Disk => match ctx.lang {
+                    Lang::ZhCn => format!(
+                        "当前总读写吞吐 {}  ·  5 分钟历史曲线",
+                        format_disk_rate(perf.disk_total_bytes_per_sec)
+                    ),
+                    Lang::EnUs => format!(
+                        "Current R/W Throughput {}  ·  5-Min History",
+                        format_disk_rate(perf.disk_total_bytes_per_sec)
+                    ),
+                },
                 PerfDetailTab::Gpu => {
                     let u = perf.gpu_vram_used_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
                     let t = perf.gpu_vram_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
-                    if t > 0.05 {
-                        format!("专用显存 {:.1} / {:.1} GB  ·  5 分钟历史曲线", u, t)
-                    } else {
-                        "实时图形与显存遥测  ·  5 分钟历史曲线".to_owned()
+                    match ctx.lang {
+                        Lang::ZhCn => {
+                            if t > 0.05 {
+                                format!("专用显存 {:.1} / {:.1} GB  ·  5 分钟历史曲线", u, t)
+                            } else {
+                                "实时图形与显存遥测  ·  5 分钟历史曲线".to_owned()
+                            }
+                        }
+                        Lang::EnUs => {
+                            if t > 0.05 {
+                                format!("Dedicated VRAM {:.1} / {:.1} GB  ·  5-Min History", u, t)
+                            } else {
+                                s.perf_gpu_sub_name.to_owned()
+                            }
+                        }
                     }
                 }
                 PerfDetailTab::Cpu => String::new(),
@@ -2386,7 +2668,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_MUTED,
+                pal.text_muted,
                 &sub_desc,
                 RECT {
                     left: inner_l,
@@ -2491,6 +2773,7 @@ impl PerfPageRenderer {
         history: &VecDeque<PerfHistoryPoint>,
         pinned_pt: Option<&PerfHistoryPoint>,
     ) {
+        let pal = ctx.theme.palette();
         let d = ctx.dpi;
         self.core_grid_rect = rc;
         self.core_cell_rects.clear();
@@ -2503,9 +2786,9 @@ impl PerfPageRenderer {
 
         let mut core_series: Vec<f64> = Vec::with_capacity(history.len());
         let border_col = if pinned_pt.is_some() {
-            COL_PIN_BORDER
+            pal.pin_border
         } else {
-            COL_CHART_BORDER
+            pal.chart_border
         };
 
         for core_idx in 0..n_cores {
@@ -2530,7 +2813,7 @@ impl PerfPageRenderer {
                 (cell.right - cell.left) as f32 - 1.0,
                 (cell.bottom - cell.top) as f32 - 1.0,
                 scale_dpi(6, d) as f32,
-                Some(colorref_to_argb(0xFF, COL_CHART_BG)),
+                Some(colorref_to_argb(0xFF, pal.chart_bg)),
                 Some((colorref_to_argb(0xFF, border_col), 1.0)),
             );
 
@@ -2553,12 +2836,12 @@ impl PerfPageRenderer {
                 right: cell.right - 2,
                 bottom: cell.bottom - 2,
             };
-            paint_mini_sparkline(hdc, chart_box, &core_series, 100.0, COL_APPLE_BLUE, false);
+            paint_mini_sparkline(hdc, chart_box, &core_series, 100.0, pal.cpu_line, false, pal);
 
             draw_line(
                 hdc,
                 ctx.font_l3,
-                COL_TEXT_MUTED,
+                pal.text_muted,
                 &format!("CPU {core_idx}"),
                 RECT {
                     left: cell.left + pad_x,
@@ -2569,11 +2852,11 @@ impl PerfPageRenderer {
                 DT_LEFT,
             );
             let pct_col = if cur_pct > 85.0 {
-                COL_CRIT_ACCENT
+                pal.crit_accent
             } else if cur_pct >= 60.0 {
-                COL_ELEV_ACCENT
+                pal.elev_accent
             } else {
-                COL_TEXT_PRIMARY
+                pal.text_primary
             };
             draw_line(
                 hdc,
@@ -2591,7 +2874,7 @@ impl PerfPageRenderer {
         }
     }
 
-    /// 详情页底部 Top 5 分列对齐微表格（序号 + 深墨黑进程名 + 淡灰 PID | 修长等宽数字分列 CPU / 内存 / 磁盘 / GPU）
+    /// 详情页底部 Top 5 分列对齐微表格
     unsafe fn paint_detail_top5(
         &mut self,
         hdc: HDC,
@@ -2601,11 +2884,23 @@ impl PerfPageRenderer {
         procs: &[ProcessInfo],
         pinned_pt: Option<&PerfHistoryPoint>,
     ) {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
+        let tcols = card_theme_cols(pal);
         let d = ctx.dpi;
         let is_pinned = pinned_pt.is_some();
-        let theme_col = CARD_THEME_COLS[tab.index()];
+        let theme_col = tcols[tab.index()];
 
-        // 统一温润微灰子卡底色（历史态仅柔和加亮冷蓝细描边，绝不整块刺眼蓝）
+        let top5_bg = if is_pinned {
+            pal.bg_snapshot
+        } else {
+            pal.subcard_bg
+        };
+        let top5_bd = if is_pinned {
+            pal.border_snapshot
+        } else {
+            pal.subcard_border
+        };
         draw_round_rect(
             hdc,
             rc.left as f32 + 0.5,
@@ -2613,18 +2908,14 @@ impl PerfPageRenderer {
             (rc.right - rc.left) as f32 - 1.0,
             (rc.bottom - rc.top) as f32 - 1.0,
             scale_dpi(10, d) as f32,
-            Some(colorref_to_argb(0xFF, COL_SUBCARD_BG)),
-            Some((
-                colorref_to_argb(0xFF, if is_pinned { COL_PIN_BORDER } else { COL_SUBCARD_BORDER }),
-                1.0,
-            )),
+            Some(colorref_to_argb(0xFF, top5_bg)),
+            Some((colorref_to_argb(0xFF, top5_bd), 1.0)),
         );
 
         let pad_x = scale_dpi(12, d);
         let pad_y = scale_dpi(7, d);
         let hdr_h = scale_dpi(19, d);
 
-        // 右侧 4 列固定等宽数值栏布局：CPU | 内存 | 磁盘 | GPU
         let inner_w = (rc.right - rc.left - pad_x * 2).max(200);
         let col_gap = scale_dpi(6, d);
         let (w_cpu, w_mem, w_disk, w_gpu) = if inner_w >= scale_dpi(460, d) {
@@ -2652,26 +2943,25 @@ impl PerfPageRenderer {
         let x_cpu_l = x_cpu_r - w_cpu;
         let name_right_lim = (x_cpu_l - scale_dpi(10, d)).max(rc.left + pad_x + scale_dpi(80, d));
 
-        // 标题行左侧（无重复时间戳与按钮，干净克制）
         let hdr_title = if is_pinned {
             match tab {
-                PerfDetailTab::Cpu => "历史快照 · CPU Top 5（双击定位）",
-                PerfDetailTab::Memory => "历史快照 · 内存 Top 5（双击定位）",
-                PerfDetailTab::Disk => "历史快照 · 磁盘 Top 5（双击定位）",
-                PerfDetailTab::Gpu => "历史快照 · GPU Top 5（双击定位）",
+                PerfDetailTab::Cpu => s.top5_hist_cpu,
+                PerfDetailTab::Memory => s.top5_hist_mem,
+                PerfDetailTab::Disk => s.top5_hist_disk,
+                PerfDetailTab::Gpu => s.top5_hist_gpu,
             }
         } else {
             match tab {
-                PerfDetailTab::Cpu => "最忙 CPU 进程 Top 5（双击定位）",
-                PerfDetailTab::Memory => "最高内存占用 Top 5（双击定位）",
-                PerfDetailTab::Disk => "最高磁盘读写 Top 5（双击定位）",
-                PerfDetailTab::Gpu => "最忙 GPU 进程 Top 5（双击定位）",
+                PerfDetailTab::Cpu => s.top5_live_cpu,
+                PerfDetailTab::Memory => s.top5_live_mem,
+                PerfDetailTab::Disk => s.top5_live_disk,
+                PerfDetailTab::Gpu => s.top5_live_gpu,
             }
         };
         draw_line(
             hdc,
             ctx.font_l3,
-            if is_pinned { COL_TEXT_PRIMARY } else { COL_TEXT_MUTED },
+            if is_pinned { pal.text_primary } else { pal.text_muted },
             hdr_title,
             RECT {
                 left: rc.left + pad_x,
@@ -2682,19 +2972,18 @@ impl PerfPageRenderer {
             DT_LEFT,
         );
 
-        // 右侧 4 列微型表头（当前维度对应表头色彩强调，字号完全统一）
         let col_defs: [(&str, i32, i32, PerfDetailTab); 4] = [
-            ("CPU", x_cpu_l, x_cpu_r, PerfDetailTab::Cpu),
-            ("内存", x_mem_l, x_mem_r, PerfDetailTab::Memory),
-            ("磁盘", x_disk_l, x_disk_r, PerfDetailTab::Disk),
-            ("GPU", x_gpu_l, x_gpu_r, PerfDetailTab::Gpu),
+            (s.top5_col_cpu, x_cpu_l, x_cpu_r, PerfDetailTab::Cpu),
+            (s.top5_col_mem, x_mem_l, x_mem_r, PerfDetailTab::Memory),
+            (s.top5_col_disk, x_disk_l, x_disk_r, PerfDetailTab::Disk),
+            (s.top5_col_gpu, x_gpu_l, x_gpu_r, PerfDetailTab::Gpu),
         ];
         for (lbl, cl, cr, ctab) in col_defs {
             let is_primary = ctab == tab;
             draw_line(
                 hdc,
                 ctx.font_l3,
-                if is_primary { theme_col } else { COL_TEXT_MUTED },
+                if is_primary { theme_col } else { pal.text_muted },
                 lbl,
                 RECT {
                     left: cl,
@@ -2706,7 +2995,6 @@ impl PerfPageRenderer {
             );
         }
 
-        // 表头细分隔线
         let sep_y = rc.top + pad_y + hdr_h + scale_dpi(2, d);
         let old_p = SelectObject(hdc, ctx.grid_pen as *mut c_void);
         MoveToEx(hdc, rc.left + pad_x, sep_y, null_mut());
@@ -2741,11 +3029,10 @@ impl PerfPageRenderer {
             };
             self.detail_top5_rows.push((row_rc, e.pid, e.name.clone()));
 
-            // 序号（与进程名及右侧数值统一 L2 标准字号与基线）
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_MUTED,
+                pal.text_muted,
                 &format!("{}", idx + 1),
                 RECT {
                     left: row_rc.left,
@@ -2756,7 +3043,6 @@ impl PerfPageRenderer {
                 DT_LEFT,
             );
 
-            // 干净 L2 深墨黑进程名 + 淡灰 (PID)
             let name_l = row_rc.left + rank_w + scale_dpi(2, d);
             let pid_str = format!(" ({})", e.pid);
             let name_w = measure_text_width(hdc, ctx.font_l2, &e.name);
@@ -2766,7 +3052,7 @@ impl PerfPageRenderer {
                 draw_line(
                     hdc,
                     ctx.font_l2,
-                    COL_TEXT_PRIMARY,
+                    pal.text_primary,
                     &e.name,
                     RECT {
                         left: name_l,
@@ -2779,7 +3065,7 @@ impl PerfPageRenderer {
                 draw_line(
                     hdc,
                     ctx.font_l3,
-                    COL_TEXT_FAINT,
+                    pal.text_faint,
                     &pid_str,
                     RECT {
                         left: name_l + name_w + scale_dpi(2, d),
@@ -2793,7 +3079,7 @@ impl PerfPageRenderer {
                 draw_line(
                     hdc,
                     ctx.font_l2,
-                    COL_TEXT_PRIMARY,
+                    pal.text_primary,
                     &e.name,
                     RECT {
                         left: name_l,
@@ -2805,7 +3091,6 @@ impl PerfPageRenderer {
                 );
             }
 
-            // 右侧 4 列统一 L2（9.5pt Regular）等宽数字：仅当前维度主指标着主题色，其余中性深灰 #4B5563
             let vals = [
                 (e.fmt_cpu_col(), x_cpu_l, x_cpu_r, PerfDetailTab::Cpu, e.cpu_pct < 0.05),
                 (e.fmt_mem_col(), x_mem_l, x_mem_r, PerfDetailTab::Memory, false),
@@ -2821,11 +3106,11 @@ impl PerfPageRenderer {
             for (txt, cl, cr, ctab, is_zero) in vals {
                 let is_primary = ctab == tab;
                 let col = if is_primary {
-                    if is_zero { COL_TEXT_FAINT } else { theme_col }
+                    if is_zero { pal.text_faint } else { theme_col }
                 } else if is_zero {
-                    COL_TEXT_FAINT
+                    pal.text_faint
                 } else {
-                    COL_TEXT_AUX_NUM
+                    pal.text_num
                 };
                 draw_line(
                     hdc,
@@ -2855,12 +3140,14 @@ impl PerfPageRenderer {
         pstatus: PawnIoStatus,
         ctx: &PerfPaintCtx,
     ) -> i32 {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
         let d = ctx.dpi;
-        let dir_txt = "打开目录";
+        let dir_txt = s.pawnio_open_dir;
         let setup_txt = if pstatus == PawnIoStatus::ModuleMissing {
-            "缺少 .bin · 查看指引"
+            s.pawnio_missing_bin
         } else {
-            "配置 CPU 温度"
+            s.pawnio_cfg_temp
         };
         let btn_gap = scale_dpi(5, d);
         let dir_w = measure_text_width(hdc, ctx.font_l3, dir_txt) + scale_dpi(14, d);
@@ -2882,9 +3169,9 @@ impl PerfPageRenderer {
         let mut leftmost = setup_rc.left;
         let dir_highlight = pstatus == PawnIoStatus::ModuleMissing;
         let (dir_bg, dir_bd, dir_fg) = if dir_highlight {
-            (COL_LINK_PILL_BG, COL_LINK_PILL_BD, COL_APPLE_BLUE)
+            (pal.link_pill_bg, pal.link_pill_bd, pal.blue)
         } else {
-            (COL_NEUTRAL_PILL_BG, COL_NEUTRAL_PILL_BD, COL_TEXT_DESC)
+            (pal.neutral_pill_bg, pal.neutral_pill_bd, pal.text_desc)
         };
         if dir_rc.right - dir_rc.left >= scale_dpi(42, d) {
             draw_round_rect(
@@ -2909,10 +3196,10 @@ impl PerfPageRenderer {
             (setup_rc.right - setup_rc.left) as f32 - 1.0,
             (setup_rc.bottom - setup_rc.top) as f32 - 1.0,
             scale_dpi(6, d) as f32,
-            Some(colorref_to_argb(0xFF, COL_LINK_PILL_BG)),
-            Some((colorref_to_argb(0xFF, COL_LINK_PILL_BD), 1.0)),
+            Some(colorref_to_argb(0xFF, pal.link_pill_bg)),
+            Some((colorref_to_argb(0xFF, pal.link_pill_bd), 1.0)),
         );
-        draw_line(hdc, ctx.font_l3, COL_APPLE_BLUE, setup_txt, setup_rc, DT_CENTER);
+        draw_line(hdc, ctx.font_l3, pal.blue, setup_txt, setup_rc, DT_CENTER);
         self.pawnio_btn_local = Some(setup_rc);
         leftmost
     }
@@ -2940,10 +3227,12 @@ impl PerfPageRenderer {
         pinned_sample_idx: Option<usize>,
         history: &VecDeque<PerfHistoryPoint>,
     ) {
+        let pal = ctx.theme.palette();
         let d = ctx.dpi;
         let rad = scale_dpi(12, d) as f32;
         let is_card_pinned = pinned_sample_idx.is_some();
-        let (surf_bg, surf_bd, headline_col, _) = load_level_surface(load_level, theme_col);
+        let (surf_bg, surf_bd, headline_col, _) =
+            load_level_surface(load_level, theme_col, pal, ctx.lang);
         let (bd_col, bd_w) = if is_card_pinned {
             (theme_col, 1.4)
         } else {
@@ -2958,6 +3247,7 @@ impl PerfPageRenderer {
             rad,
             colorref_to_argb(0xFF, surf_bg),
             Some((colorref_to_argb(0xFF, bd_col), bd_w)),
+            pal.is_dark,
         );
 
         let px = scale_dpi(16, d);
@@ -3006,7 +3296,7 @@ impl PerfPageRenderer {
         draw_line(
             hdc,
             ctx.font_l2,
-            COL_TEXT_PRIMARY,
+            pal.text_primary,
             title,
             RECT {
                 left: rc.left + px,
@@ -3032,6 +3322,8 @@ impl PerfPageRenderer {
 
         let sub_top = rc.top + py + scale_dpi(26, d);
         let sub_bot = sub_top + scale_dpi(19, d);
+        self.overview_detail_rects[card_idx] = empty_rect();
+        self.overview_detail_bgs[card_idx] = surf_bg;
         if let Some(pstatus) = pawnio_prompt {
             let leftmost = self.paint_pawnio_pills(
                 hdc,
@@ -3045,7 +3337,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_MUTED,
+                pal.text_muted,
                 subtitle,
                 RECT {
                     left: rc.left + px,
@@ -3055,11 +3347,35 @@ impl PerfPageRenderer {
                 },
                 DT_LEFT,
             );
+        } else if !is_card_pinned {
+            let cue_txt = ctx.lang.strings().perf_detail_btn;
+            let cue_w = measure_text_width(hdc, ctx.font_l2, cue_txt) + scale_dpi(4, d);
+            let cue_rc = RECT {
+                left: (rc.right - px - cue_w).max(rc.left + px + scale_dpi(60, d)),
+                top: sub_top,
+                right: rc.right - px,
+                bottom: sub_bot,
+            };
+            self.overview_detail_rects[card_idx] = cue_rc;
+            draw_line(
+                hdc,
+                ctx.font_l2,
+                pal.text_muted,
+                subtitle,
+                RECT {
+                    left: rc.left + px,
+                    top: sub_top,
+                    right: (cue_rc.left - scale_dpi(8, d)).max(rc.left + px + scale_dpi(40, d)),
+                    bottom: sub_bot,
+                },
+                DT_LEFT,
+            );
+            draw_line(hdc, ctx.font_l2, pal.text_muted, cue_txt, cue_rc, DT_RIGHT);
         } else {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_MUTED,
+                pal.text_muted,
                 subtitle,
                 RECT {
                     left: rc.left + px,
@@ -3072,6 +3388,11 @@ impl PerfPageRenderer {
         }
 
         let top3_row_h = scale_dpi(18, d);
+        let gpu_hdr_h = if card_idx == 3 && !is_card_pinned {
+            scale_dpi(15, d)
+        } else {
+            0
+        };
         let pinned_snap_h = scale_dpi(102, d);
         let bottom_block_h = if is_card_pinned {
             pinned_snap_h
@@ -3081,7 +3402,7 @@ impl PerfPageRenderer {
             } else {
                 0
             };
-            top3_row_h * 3 + scale_dpi(4, d) + commit_h
+            top3_row_h * 3 + scale_dpi(4, d) + commit_h + gpu_hdr_h
         };
 
         let chart_top = rc.top + py + scale_dpi(47, d);
@@ -3125,6 +3446,23 @@ impl PerfPageRenderer {
         }
 
         let mut list_top = chart_rc.bottom + scale_dpi(7, d);
+        if card_idx == 3 {
+            let hdr_h = scale_dpi(15, d);
+            draw_line(
+                hdc,
+                ctx.font_l3,
+                pal.text_muted,
+                ctx.lang.strings().perf_top3_vram,
+                RECT {
+                    left: rc.left + px,
+                    top: list_top - scale_dpi(1, d),
+                    right: rc.right - px,
+                    bottom: list_top + hdr_h - scale_dpi(1, d),
+                },
+                DT_LEFT,
+            );
+            list_top += hdr_h;
+        }
         if let Some(ratio) = commit_ratio {
             draw_mini_bar_aa(
                 hdc,
@@ -3136,6 +3474,7 @@ impl PerfPageRenderer {
                 },
                 ratio,
                 headline_col,
+                pal,
             );
             list_top += scale_dpi(11, d);
         }
@@ -3149,7 +3488,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_DESC,
+                pal.text_desc,
                 &format!("Top{}  {}", idx + 1, name),
                 RECT {
                     left: rc.left + px,
@@ -3162,7 +3501,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_PRIMARY,
+                pal.text_primary,
                 val,
                 RECT {
                     left: rc.right - px - vw,
@@ -3185,6 +3524,8 @@ impl PerfPageRenderer {
         sample: &PerfHistoryPoint,
         theme_col: u32,
     ) {
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
         let d = ctx.dpi;
         self.pinned_card_rect_local = Some(rc);
 
@@ -3195,15 +3536,19 @@ impl PerfPageRenderer {
             (rc.right - rc.left) as f32 - 1.0,
             (rc.bottom - rc.top) as f32 - 1.0,
             scale_dpi(9, d) as f32,
-            colorref_to_argb(0xFF, COL_PIN_SNAP_BG),
-            Some((colorref_to_argb(0xFF, COL_PIN_BORDER), 1.0)),
+            colorref_to_argb(0xFF, pal.pin_snap_bg),
+            Some((colorref_to_argb(0xFF, pal.pin_border), 1.0)),
+            pal.is_dark,
         );
 
         let px = scale_dpi(10, d);
         let py = scale_dpi(6, d);
         let btn_h = scale_dpi(19, d);
 
-        let detail_txt = "完整详情 ›";
+        let detail_txt = match ctx.lang {
+            Lang::ZhCn => "完整详情 ›",
+            Lang::EnUs => s.perf_detail_btn,
+        };
         let detail_w = measure_text_width(hdc, ctx.font_l3, detail_txt) + scale_dpi(14, d);
         let detail_rc = RECT {
             left: (rc.right - px - detail_w).max(rc.left + px + scale_dpi(90, d)),
@@ -3218,18 +3563,18 @@ impl PerfPageRenderer {
             (detail_rc.right - detail_rc.left) as f32 - 1.0,
             (detail_rc.bottom - detail_rc.top) as f32 - 1.0,
             scale_dpi(6, d) as f32,
-            Some(colorref_to_argb(0xFF, COL_LINK_PILL_BG)),
-            Some((colorref_to_argb(0xFF, COL_LINK_PILL_BD), 1.0)),
+            Some(colorref_to_argb(0xFF, pal.link_pill_bg)),
+            Some((colorref_to_argb(0xFF, pal.link_pill_bd), 1.0)),
         );
-        draw_line(hdc, ctx.font_l3, COL_APPLE_BLUE, detail_txt, detail_rc, DT_CENTER);
+        draw_line(hdc, ctx.font_l3, pal.blue, detail_txt, detail_rc, DT_CENTER);
         self.pinned_detail_btn_local = Some((detail_rc, PerfDetailTab::from_index(card_idx)));
 
         let hdr_right = (detail_rc.left - scale_dpi(6, d)).max(rc.left + px + scale_dpi(60, d));
         draw_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_PRIMARY,
-            &sample.summary_metric_line(card_idx),
+            pal.text_primary,
+            &sample.summary_metric_line(card_idx, ctx.lang),
             RECT {
                 left: rc.left + px,
                 top: rc.top + py,
@@ -3245,7 +3590,6 @@ impl PerfPageRenderer {
         LineTo(hdc, rc.right - px, sep_y);
         SelectObject(hdc, old_p);
 
-        // Top 3 当时进程：左深黑加粗名，右两列等宽（主指标主题色 + 辅指标中性深灰 #4B5563）
         let row_h = scale_dpi(18, d);
         let col2_w = scale_dpi(66, d);
         let col1_w = scale_dpi(66, d);
@@ -3265,7 +3609,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_PRIMARY,
+                pal.text_primary,
                 &format!("{}  {}", i + 1, e.name),
                 RECT {
                     left: rc.left + px,
@@ -3291,7 +3635,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l2,
-                COL_TEXT_AUX_NUM,
+                pal.text_num,
                 &aux_s,
                 RECT {
                     left: c2_l,
@@ -3321,6 +3665,7 @@ impl PerfPageRenderer {
         history: &VecDeque<PerfHistoryPoint>,
         is_detail_big: bool,
     ) {
+        let pal = ctx.theme.palette();
         let d = ctx.dpi;
         draw_round_rect(
             hdc,
@@ -3329,8 +3674,8 @@ impl PerfPageRenderer {
             (rc.right - rc.left) as f32 - 1.0,
             (rc.bottom - rc.top) as f32 - 1.0,
             scale_dpi(8, d) as f32,
-            Some(colorref_to_argb(0xFF, COL_CHART_BG)),
-            Some((colorref_to_argb(0xFF, COL_CHART_BORDER), 1.0)),
+            Some(colorref_to_argb(0xFF, pal.chart_bg)),
+            Some((colorref_to_argb(0xFF, pal.chart_border), 1.0)),
         );
 
         let il = rc.left + 2;
@@ -3393,7 +3738,7 @@ impl PerfPageRenderer {
         draw_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_FAINT,
+            pal.text_faint,
             max_y_label,
             RECT {
                 left: rc.right - lbl_w - scale_dpi(6, d),
@@ -3408,7 +3753,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l3,
-                COL_TEXT_FAINT,
+                pal.text_faint,
                 mid_y_label,
                 RECT {
                     left: rc.right - lbl_w - scale_dpi(6, d),
@@ -3423,7 +3768,7 @@ impl PerfPageRenderer {
             draw_line(
                 hdc,
                 ctx.font_l3,
-                COL_TEXT_FAINT,
+                pal.text_faint,
                 if slot == 2 { "0" } else { "0%" },
                 RECT {
                     left: rc.right - lbl_w - scale_dpi(6, d),
@@ -3435,7 +3780,7 @@ impl PerfPageRenderer {
             );
         }
 
-        // 3. 100% 真实历史峰值标记（波峰小圆点 + 极淡水平参考虚线 + 左上角紧凑「峰值 XX」微标）
+        // 3. 100% 真实历史峰值标记
         if let Some((pk_idx, pk_val)) = peak_info {
             if pk_val >= 0.05 {
                 if let Some(&pk_pt) = self.curve_pts[slot].get(pk_idx) {
@@ -3457,16 +3802,20 @@ impl PerfPageRenderer {
                         Some(&self.gp_peak_border),
                     );
 
+                    let peak_word = match ctx.lang {
+                        Lang::ZhCn => "峰值",
+                        Lang::EnUs => "Peak",
+                    };
                     let peak_txt = match slot {
                         2 => {
                             if pk_val >= 1.0 {
-                                format!("峰值 {:.1} MB/s", pk_val)
+                                format!("{peak_word} {:.1} MB/s", pk_val)
                             } else {
-                                format!("峰值 {:.0} KB/s", pk_val * 1024.0)
+                                format!("{peak_word} {:.0} KB/s", pk_val * 1024.0)
                             }
                         }
-                        1 => format!("峰值 {:.0}%", pk_val),
-                        _ => format!("峰值 {:.1}%", pk_val),
+                        1 => format!("{peak_word} {:.0}%", pk_val),
+                        _ => format!("{peak_word} {:.1}%", pk_val),
                     };
                     let pw = measure_text_width(hdc, ctx.font_l3, &peak_txt) + scale_dpi(12, d);
                     let ph = scale_dpi(16, d);
@@ -3484,7 +3833,7 @@ impl PerfPageRenderer {
                             (prc.right - prc.left) as f32 - 1.0,
                             (prc.bottom - prc.top) as f32 - 1.0,
                             scale_dpi(8, d) as f32,
-                            Some(0xE8FF_FFFF),
+                            Some(pal.peak_label_bg_argb),
                             Some((colorref_to_argb(0x45, theme_col), 1.0)),
                         );
                         draw_line(hdc, ctx.font_l3, theme_col, &peak_txt, prc, DT_CENTER);
@@ -3508,7 +3857,7 @@ impl PerfPageRenderer {
             );
         }
 
-        // 5. 钉住历史锚点（1.5px 柔和实线 + 光晕圆点 + 竖线顶部极简胶囊 `20:46:12 · 6.9%`）
+        // 5. 钉住历史锚点
         if let Some(pidx) = pinned_sample_idx {
             if let (Some(&pt), Some(sample)) = (self.curve_pts[slot].get(pidx), history.get(pidx)) {
                 draw_line_cached(hdc, pt.x, it as f32, pt.x, ib as f32, &self.gp_pin_lines[slot]);
@@ -3541,7 +3890,7 @@ impl PerfPageRenderer {
                     (tag_rc.right - tag_rc.left) as f32 - 1.0,
                     (tag_rc.bottom - tag_rc.top) as f32 - 1.0,
                     scale_dpi(8, d) as f32,
-                    Some(0xF6FF_FFFF),
+                    Some(pal.tip_bg_argb),
                     Some((colorref_to_argb(0xB8, theme_col), 1.0)),
                 );
                 draw_line(hdc, ctx.font_l3, theme_col, &tag, tag_rc, DT_CENTER);
@@ -3578,8 +3927,11 @@ impl PerfPageRenderer {
         let py = pt_base.y - rc.top as f32;
         let it = (inner.top - rc.top) as f32;
         let ib = (inner.bottom - rc.top) as f32;
+        let pal = ctx.theme.palette();
+        let s = ctx.lang.strings();
+        let tcols = card_theme_cols(pal);
         let d = ctx.dpi;
-        let theme_col = CARD_THEME_COLS[card_idx];
+        let theme_col = tcols[card_idx];
 
         draw_line_cached(hdc, px, it, px, ib, &self.gp_dash_pen);
 
@@ -3594,16 +3946,17 @@ impl PerfPageRenderer {
         );
 
         let time_line = sample.hms.as_str();
-        let metric_line = sample.summary_metric_line(card_idx);
+        let metric_line = sample.summary_metric_line(card_idx, ctx.lang);
         let busy_line = match card_idx {
-            0 => format!("最忙: {} ({:.1}%)", sample.top_cpu.0, sample.top_cpu.1),
-            1 => format!("最大: {} ({:.0} MB)", sample.top_mem.0, sample.top_mem.1),
+            0 => format!("{}: {} ({:.1}%)", s.hover_busiest, sample.top_cpu.0, sample.top_cpu.1),
+            1 => format!("{}: {} ({:.0} MB)", s.hover_largest, sample.top_mem.0, sample.top_mem.1),
             2 => format!(
-                "最忙: {} ({})",
+                "{}: {} ({})",
+                s.hover_busiest,
                 sample.top_disk.0,
                 format_disk_rate(sample.top_disk.1)
             ),
-            _ => format!("最忙: {}", sample.top_gpu),
+            _ => format!("{}: {}", s.hover_busiest, sample.top_gpu),
         };
 
         let w_time = measure_tooltip_line_w(hdc, ctx.font_l3, time_line);
@@ -3663,7 +4016,7 @@ impl PerfPageRenderer {
         draw_wrapped_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_MUTED,
+            pal.text_muted,
             time_line,
             RECT {
                 left: tip_rc.left + pad_x,
@@ -3694,7 +4047,7 @@ impl PerfPageRenderer {
             draw_wrapped_line(
                 hdc,
                 ctx.font_l3,
-                COL_TEXT_PRIMARY,
+                pal.text_primary,
                 &busy_line,
                 RECT {
                     left: tip_rc.left + pad_x,
@@ -3740,6 +4093,7 @@ impl PerfPageRenderer {
         let hdc = self.ov_dc;
         BitBlt(hdc, 0, 0, cw, ch, self.base_dc, rc.left, rc.top, SRCCOPY);
 
+        let pal = ctx.theme.palette();
         let d = ctx.dpi;
         let cell = offset_rect(self.core_cell_rects[core_idx], -rc.left, -rc.top);
         draw_round_rect_cached(
@@ -3754,7 +4108,10 @@ impl PerfPageRenderer {
         );
 
         let pct = self.core_latest_pcts.get(core_idx).copied().unwrap_or(0.0);
-        let badge = format!("逻辑核心 #{core_idx} · {pct:.1}%");
+        let badge = match ctx.lang {
+            Lang::ZhCn => format!("逻辑核心 #{core_idx} · {pct:.1}%"),
+            Lang::EnUs => format!("Core #{core_idx} · {pct:.1}%"),
+        };
         let bw = measure_tooltip_line_w(hdc, ctx.font_l3, &badge) + scale_dpi(18, d);
         let bh = scale_dpi(22, d);
         let bx = (cell.left + (cell.right - cell.left - bw) / 2).clamp(4, (cw - bw - 4).max(4));
@@ -3780,7 +4137,7 @@ impl PerfPageRenderer {
             Some(&self.gp_tip_border),
         );
         let old_bk = SetBkMode(hdc, TRANSPARENT as i32);
-        draw_line(hdc, ctx.font_l3, COL_APPLE_BLUE, &badge, brc, DT_CENTER);
+        draw_line(hdc, ctx.font_l3, pal.cpu_line, &badge, brc, DT_CENTER);
         SetBkMode(hdc, old_bk);
 
         BitBlt(
@@ -3810,20 +4167,31 @@ impl Drop for PerfPageRenderer {
 // 辅助排版、双微灰内嵌子卡与 Top-N 历史快照聚合函数
 // ============================================================================
 
-fn load_status_chip(level: LoadLevel, is_overheat: bool) -> Option<KpiChip> {
+fn load_status_chip(
+    level: LoadLevel,
+    is_overheat: bool,
+    pal: &ThemePalette,
+    lang: Lang,
+) -> Option<KpiChip> {
+    let s = lang.strings();
     match level {
         LoadLevel::Normal => None,
         LoadLevel::Elevated => Some(KpiChip {
-            text: "负载较高".to_owned(),
-            bg: COL_ELEV_BADGE_BG,
-            border: COL_ELEV_BADGE_BD,
-            text_col: COL_ELEV_ACCENT,
+            text: s.load_elevated.to_owned(),
+            bg: pal.elev_badge_bg,
+            border: pal.elev_badge_bd,
+            text_col: pal.elev_accent,
         }),
         LoadLevel::Critical => Some(KpiChip {
-            text: if is_overheat { "过热警告" } else { "高载满负荷" }.to_owned(),
-            bg: COL_CRIT_BADGE_BG,
-            border: COL_CRIT_BADGE_BD,
-            text_col: COL_CRIT_ACCENT,
+            text: if is_overheat {
+                s.load_overheat
+            } else {
+                s.load_critical
+            }
+            .to_owned(),
+            bg: pal.crit_badge_bg,
+            border: pal.crit_badge_bd,
+            text_col: pal.crit_accent,
         }),
     }
 }
@@ -3857,6 +4225,7 @@ unsafe fn paint_mini_sparkline(
     max_y: f64,
     theme_col: u32,
     draw_frame: bool,
+    pal: &ThemePalette,
 ) {
     let w = (rc.right - rc.left) as f32;
     let h = (rc.bottom - rc.top) as f32;
@@ -3871,8 +4240,8 @@ unsafe fn paint_mini_sparkline(
             w - 1.0,
             h - 1.0,
             4.0,
-            Some(colorref_to_argb(0xFF, COL_CHART_BG)),
-            Some((colorref_to_argb(0xFF, COL_CHART_BORDER), 1.0)),
+            Some(colorref_to_argb(0xFF, pal.chart_bg)),
+            Some((colorref_to_argb(0xFF, pal.chart_border), 1.0)),
         );
     }
     let count = series.len();
@@ -3914,6 +4283,8 @@ unsafe fn paint_detail_specs(
     procs: &[ProcessInfo],
     pinned_pt: Option<&PerfHistoryPoint>,
 ) {
+    let pal = ctx.theme.palette();
+    let s = ctx.lang.strings();
     let d = ctx.dpi;
     let sub_gap = scale_dpi(10, d);
     let total_w = (rc.right - rc.left - sub_gap).max(120);
@@ -3932,10 +4303,10 @@ unsafe fn paint_detail_specs(
         bottom: rc.bottom,
     };
 
-    let l_bd = if pinned_pt.is_some() {
-        COL_PIN_BORDER
+    let (l_bg, l_bd) = if pinned_pt.is_some() {
+        (pal.bg_snapshot, pal.border_snapshot)
     } else {
-        COL_SUBCARD_BORDER
+        (pal.subcard_bg, pal.subcard_border)
     };
     let sub_rad = scale_dpi(10, d) as f32;
     draw_round_rect(
@@ -3945,7 +4316,7 @@ unsafe fn paint_detail_specs(
         (left_card.right - left_card.left) as f32 - 1.0,
         (left_card.bottom - left_card.top) as f32 - 1.0,
         sub_rad,
-        Some(colorref_to_argb(0xFF, COL_SUBCARD_BG)),
+        Some(colorref_to_argb(0xFF, l_bg)),
         Some((colorref_to_argb(0xFF, l_bd), 1.0)),
     );
     draw_round_rect(
@@ -3955,8 +4326,8 @@ unsafe fn paint_detail_specs(
         (right_card.right - right_card.left) as f32 - 1.0,
         (right_card.bottom - right_card.top) as f32 - 1.0,
         sub_rad,
-        Some(colorref_to_argb(0xFF, COL_SUBCARD_BG)),
-        Some((colorref_to_argb(0xFF, COL_SUBCARD_BORDER), 1.0)),
+        Some(colorref_to_argb(0xFF, pal.subcard_bg)),
+        Some((colorref_to_argb(0xFF, pal.subcard_border), 1.0)),
     );
 
     let pad_x = scale_dpi(12, d);
@@ -3995,29 +4366,30 @@ unsafe fn paint_detail_specs(
                 .map(|g| format!("{:.2} GHz", g))
                 .unwrap_or_else(|| "--".to_owned());
             let (temp_s, temp_col) = match temp_opt {
-                Some(t) => (format!("{:.0}°C", t), thermal_text_color(t)),
-                None => ("未启用".to_owned(), COL_TEXT_MUTED),
+                Some(t) => (format!("{:.0}°C", t), thermal_text_color(t, pal)),
+                None => (s.spec_not_enabled.to_owned(), pal.text_muted),
             };
             let power_s = power_opt
                 .map(|w| format!("{:.1} W", w))
                 .unwrap_or_else(|| "--".to_owned());
+            let is_snap = pinned_pt.is_some();
             let left_items: [(&str, String, u32); 6] = [
-                ("利用率", format!("{:.1}%", util_v), COL_APPLE_BLUE),
-                ("实时速度", speed_s, COL_TEXT_PRIMARY),
-                ("封装温度", temp_s, temp_col),
-                ("封装功耗", power_s, COL_POWER_PILL_FG),
+                (s.spec_util, format!("{:.1}%", util_v), pal.cpu_line),
+                (if is_snap { s.spec_snap_speed } else { s.spec_speed }, speed_s, pal.text_primary),
+                (if is_snap { s.spec_snap_temp } else { s.spec_pkg_temp }, temp_s, temp_col),
+                (if is_snap { s.spec_snap_power } else { s.spec_pkg_power }, power_s, pal.power_pill_fg),
                 (
-                    "进程 / 线程 / 句柄",
+                    s.spec_pth,
                     format!(
                         "{} / {} / {}",
                         perf.total_processes, perf.total_threads, perf.total_handles
                     ),
-                    COL_TEXT_PRIMARY,
+                    pal.text_primary,
                 ),
                 (
-                    "正常运行时间",
+                    s.spec_uptime,
                     format_sys_uptime(perf.system_uptime_secs),
-                    COL_TEXT_PRIMARY,
+                    pal.text_primary,
                 ),
             ];
             paint_kpi_grid_2col(hdc, left_box, &left_items, ctx);
@@ -4032,21 +4404,21 @@ unsafe fn paint_detail_specs(
                 format!("{}", perf.physical_cores.max(1))
             };
             let right_rows: [(&str, String); 8] = [
-                ("基准速度", base_s),
-                ("插槽", format!("{}", perf.cpu_sockets.max(1))),
-                ("内核", core_s),
-                ("逻辑处理器", format!("{}", perf.logical_cpus)),
+                (s.spec_base_speed, base_s),
+                (s.spec_sockets, format!("{}", perf.cpu_sockets.max(1))),
+                (s.spec_cores, core_s),
+                (s.spec_logical_cpus, format!("{}", perf.logical_cpus)),
                 (
-                    "虚拟化",
+                    s.spec_virt,
                     if perf.virtualization_enabled {
-                        "已启用".to_owned()
+                        s.spec_enabled.to_owned()
                     } else {
-                        "已禁用".to_owned()
+                        s.spec_disabled.to_owned()
                     },
                 ),
-                ("L1 缓存", format_cache_bytes(perf.cpu_l1_bytes)),
-                ("L2 缓存", format_cache_bytes(perf.cpu_l2_bytes)),
-                ("L3 缓存", format_cache_bytes(perf.cpu_l3_bytes)),
+                (s.spec_l1, format_cache_bytes(perf.cpu_l1_bytes)),
+                (s.spec_l2, format_cache_bytes(perf.cpu_l2_bytes)),
+                (s.spec_l3, format_cache_bytes(perf.cpu_l3_bytes)),
             ];
             paint_kv_rows(hdc, right_box, &right_rows, ctx);
         }
@@ -4065,22 +4437,22 @@ unsafe fn paint_detail_specs(
             let commit_l = perf.commit_limit_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
 
             let left_items: [(&str, String, u32); 4] = [
-                ("使用中", format!("{:.1} GB ({}%)", used_gb, pct), COL_APPLE_PURPLE),
-                ("可用", format!("{:.1} GB", avail_gb), COL_TEXT_PRIMARY),
+                (s.spec_in_use, format!("{:.1} GB ({}%)", used_gb, pct), pal.mem_line),
+                (s.spec_avail, format!("{:.1} GB", avail_gb), pal.text_primary),
                 (
-                    "已提交 (Commit)",
+                    s.spec_commit,
                     format!("{:.1} / {:.1} GB", commit_u, commit_l),
-                    COL_TEXT_PRIMARY,
+                    pal.text_primary,
                 ),
-                ("已安装物理内存", format!("{:.1} GB", total_gb), COL_TEXT_PRIMARY),
+                (s.spec_installed_ram, format!("{:.1} GB", total_gb), pal.text_primary),
             ];
             paint_kpi_grid_2col(hdc, left_box, &left_items, ctx);
 
             let right_rows: [(&str, String); 4] = [
-                ("系统缓存", format_mem_bytes(perf.mem_cache_bytes)),
-                ("分页缓冲池", format_mem_bytes(perf.mem_paged_pool_bytes)),
-                ("非分页缓冲池", format_mem_bytes(perf.mem_non_paged_pool_bytes)),
-                ("总进程 / 线程", format!("{} / {}", perf.total_processes, perf.total_threads)),
+                (s.spec_sys_cache, format_mem_bytes(perf.mem_cache_bytes)),
+                (s.spec_paged_pool, format_mem_bytes(perf.mem_paged_pool_bytes)),
+                (s.spec_nonpaged_pool, format_mem_bytes(perf.mem_non_paged_pool_bytes)),
+                (s.spec_proc_threads, format!("{} / {}", perf.total_processes, perf.total_threads)),
             ];
             paint_kv_rows(hdc, right_box, &right_rows, ctx);
         }
@@ -4096,15 +4468,19 @@ unsafe fn paint_detail_specs(
                 format_disk_rate(perf.disk_total_bytes_per_sec)
             };
             let left_items: [(&str, String, u32); 2] = [
-                ("读写吞吐", rate_val, COL_APPLE_GREEN),
-                ("5 分钟峰值吞吐", format!("{:.1} MB/s", peak_mb), COL_TEXT_PRIMARY),
+                (s.spec_rw_rate, rate_val, pal.disk_line),
+                (s.spec_peak_5m, format!("{:.1} MB/s", peak_mb), pal.text_primary),
             ];
             paint_kpi_grid_2col(hdc, left_box, &left_items, ctx);
 
+            let active_val = match ctx.lang {
+                Lang::ZhCn => format!("{active_io} 个"),
+                Lang::EnUs => format!("{active_io}"),
+            };
             let right_rows: [(&str, String); 3] = [
-                ("活跃读写进程", format!("{} 个", active_io)),
-                ("统计口径", "全进程 Read + Write 字节差".to_owned()),
-                ("历史窗口", "150 点（约 5 分钟）".to_owned()),
+                (s.spec_active_io, active_val),
+                (s.spec_metric_scope, s.spec_metric_scope_val.to_owned()),
+                (s.spec_hist_win, s.spec_hist_win_val.to_owned()),
             ];
             paint_kv_rows(hdc, right_box, &right_rows, ctx);
         }
@@ -4132,8 +4508,8 @@ unsafe fn paint_detail_specs(
                     )
                 };
             let (temp_s, temp_col) = match temp_opt {
-                Some(t) => (format!("{:.0}°C", t), thermal_text_color(t)),
-                None => ("--".to_owned(), COL_TEXT_MUTED),
+                Some(t) => (format!("{:.0}°C", t), thermal_text_color(t, pal)),
+                None => ("--".to_owned(), pal.text_muted),
             };
             let power_s = power_opt
                 .map(|w| format!("{:.1} W", w))
@@ -4142,11 +4518,12 @@ unsafe fn paint_detail_specs(
                 .map(|f| format!("{f}%"))
                 .unwrap_or_else(|| "--".to_owned());
 
+            let is_snap = pinned_pt.is_some();
             let left_items: [(&str, String, u32); 4] = [
-                ("GPU 利用率", util_s, COL_APPLE_ORANGE),
-                ("核心温度", temp_s, temp_col),
-                ("实时功耗", power_s, COL_POWER_PILL_FG),
-                ("风扇转速", fan_s, COL_TEXT_PRIMARY),
+                (s.spec_gpu_util, util_s, pal.gpu_line),
+                (if is_snap { s.spec_snap_temp } else { s.spec_core_temp }, temp_s, temp_col),
+                (if is_snap { s.spec_snap_power } else { s.spec_live_power }, power_s, pal.power_pill_fg),
+                (s.spec_fan_speed, fan_s, pal.text_primary),
             ];
             paint_kpi_grid_2col(hdc, left_box, &left_items, ctx);
 
@@ -4167,10 +4544,10 @@ unsafe fn paint_detail_specs(
                 .unwrap_or_else(|| "--".to_owned());
 
             let right_rows: [(&str, String); 4] = [
-                ("核心频率", clk_s),
-                ("显存频率", mclk_s),
-                ("专用显存", vram_s),
-                ("图形处理器", perf.gpu_name.clone()),
+                (s.spec_gpu_clk, clk_s),
+                (s.spec_mem_clk, mclk_s),
+                (s.spec_ded_vram, vram_s),
+                (s.spec_adapter, perf.gpu_name.clone()),
             ];
             paint_kv_rows(hdc, right_box, &right_rows, ctx);
         }
@@ -4183,6 +4560,7 @@ unsafe fn paint_kpi_grid_2col(
     items: &[(&str, String, u32)],
     ctx: &PerfPaintCtx,
 ) {
+    let pal = ctx.theme.palette();
     let d = ctx.dpi;
     let rows = items.len().div_ceil(2).max(1);
     let col_w = ((rc.right - rc.left) / 2).max(60);
@@ -4198,7 +4576,7 @@ unsafe fn paint_kpi_grid_2col(
         draw_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_MUTED,
+            pal.text_muted,
             lbl,
             RECT {
                 left: x,
@@ -4225,10 +4603,11 @@ unsafe fn paint_kpi_grid_2col(
 }
 
 unsafe fn paint_kv_rows(hdc: HDC, rc: RECT, rows: &[(&str, String)], ctx: &PerfPaintCtx) {
+    let pal = ctx.theme.palette();
     let d = ctx.dpi;
     let n = rows.len().max(1) as i32;
     let rh = ((rc.bottom - rc.top) / n).clamp(scale_dpi(15, d), scale_dpi(24, d));
-    let key_w = scale_dpi(82, d).min((rc.right - rc.left) / 2);
+    let key_w = scale_dpi(88, d).min((rc.right - rc.left) / 2);
 
     for (i, (k, v)) in rows.iter().enumerate() {
         let y = rc.top + i as i32 * rh;
@@ -4238,7 +4617,7 @@ unsafe fn paint_kv_rows(hdc: HDC, rc: RECT, rows: &[(&str, String)], ctx: &PerfP
         draw_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_MUTED,
+            pal.text_muted,
             k,
             RECT {
                 left: rc.left,
@@ -4251,7 +4630,7 @@ unsafe fn paint_kv_rows(hdc: HDC, rc: RECT, rows: &[(&str, String)], ctx: &PerfP
         draw_line(
             hdc,
             ctx.font_l3,
-            COL_TEXT_PRIMARY,
+            pal.text_primary,
             v,
             RECT {
                 left: rc.left + key_w + scale_dpi(4, d),
@@ -4292,7 +4671,13 @@ fn format_mem_bytes(bytes: u64) -> String {
     }
 }
 
-unsafe fn draw_mini_bar_aa(hdc: HDC, rc: RECT, ratio: f64, fill_col: u32) {
+unsafe fn draw_mini_bar_aa(
+    hdc: HDC,
+    rc: RECT,
+    ratio: f64,
+    fill_col: u32,
+    pal: &ThemePalette,
+) {
     let w = (rc.right - rc.left) as f32;
     let h = (rc.bottom - rc.top) as f32;
     if w <= 4.0 || h <= 2.0 {
@@ -4306,7 +4691,7 @@ unsafe fn draw_mini_bar_aa(hdc: HDC, rc: RECT, ratio: f64, fill_col: u32) {
         w,
         h,
         rad,
-        Some(colorref_to_argb(0xFF, COL_BORDER)),
+        Some(colorref_to_argb(0xFF, pal.border)),
         None,
     );
     let fw = (w * ratio.clamp(0.0, 1.0) as f32).min(w);
@@ -4458,20 +4843,120 @@ fn collect_top_cpu(procs: &[ProcessInfo], limit: usize) -> Vec<(u32, String, Str
 }
 
 fn collect_top_mem(procs: &[ProcessInfo], limit: usize) -> Vec<(u32, String, String)> {
-    snapshot_top_mem(procs, limit)
-        .into_iter()
-        .map(|e| (e.pid, e.name, format!("{:.0} MB", e.mem_mb)))
+    use std::collections::HashMap;
+    struct FamAgg {
+        label: String,
+        rep_pid: u32,
+        rep_ws: u64,
+        total_ws: u64,
+        count: usize,
+    }
+    let mut map: HashMap<String, FamAgg> = HashMap::new();
+    for p in procs {
+        if p.pid == 0 {
+            continue;
+        }
+        let key = if !p.group_key.is_empty() {
+            p.group_key.clone()
+        } else {
+            p.name.to_ascii_lowercase()
+        };
+        let label = if !p.group_label.is_empty() {
+            p.group_label.clone()
+        } else {
+            p.name.clone()
+        };
+        let entry = map.entry(key).or_insert_with(|| FamAgg {
+            label,
+            rep_pid: p.pid,
+            rep_ws: p.working_set_bytes,
+            total_ws: 0,
+            count: 0,
+        });
+        entry.total_ws += p.working_set_bytes;
+        entry.count += 1;
+        if p.working_set_bytes > entry.rep_ws {
+            entry.rep_ws = p.working_set_bytes;
+            entry.rep_pid = p.pid;
+        }
+    }
+    let mut list: Vec<FamAgg> = map.into_values().collect();
+    list.sort_by(|a, b| b.total_ws.cmp(&a.total_ws));
+    list.into_iter()
+        .take(limit)
+        .map(|f| {
+            let name = if f.count > 1 {
+                format!("{} ({})", f.label, f.count)
+            } else {
+                f.label
+            };
+            let mb = f.total_ws as f64 / (1024.0 * 1024.0);
+            (f.rep_pid, name, format!("{:.0} MB", mb))
+        })
         .collect()
 }
 
 fn collect_top_disk(procs: &[ProcessInfo], limit: usize) -> Vec<(u32, String, String)> {
-    snapshot_top_disk(procs, limit)
-        .into_iter()
-        .map(|e| (e.pid, e.name, format_disk_rate(e.disk_kbps * 1024.0)))
+    use std::collections::HashMap;
+    struct FamAgg {
+        label: String,
+        rep_pid: u32,
+        rep_disk: f64,
+        total_disk: f64,
+        total_ws: u64,
+        count: usize,
+    }
+    let mut map: HashMap<String, FamAgg> = HashMap::new();
+    for p in procs {
+        if p.pid == 0 {
+            continue;
+        }
+        let key = if !p.group_key.is_empty() {
+            p.group_key.clone()
+        } else {
+            p.name.to_ascii_lowercase()
+        };
+        let label = if !p.group_label.is_empty() {
+            p.group_label.clone()
+        } else {
+            p.name.clone()
+        };
+        let entry = map.entry(key).or_insert_with(|| FamAgg {
+            label,
+            rep_pid: p.pid,
+            rep_disk: p.disk_bytes_per_sec,
+            total_disk: 0.0,
+            total_ws: 0,
+            count: 0,
+        });
+        entry.total_disk += p.disk_bytes_per_sec;
+        entry.total_ws += p.working_set_bytes;
+        entry.count += 1;
+        if p.disk_bytes_per_sec > entry.rep_disk {
+            entry.rep_disk = p.disk_bytes_per_sec;
+            entry.rep_pid = p.pid;
+        }
+    }
+    let mut list: Vec<FamAgg> = map.into_values().collect();
+    list.sort_by(|a, b| {
+        b.total_disk
+            .total_cmp(&a.total_disk)
+            .then_with(|| b.total_ws.cmp(&a.total_ws))
+    });
+    list.into_iter()
+        .take(limit)
+        .map(|f| {
+            let name = if f.count > 1 {
+                format!("{} ({})", f.label, f.count)
+            } else {
+                f.label
+            };
+            (f.rep_pid, name, format_disk_rate(f.total_disk))
+        })
         .collect()
 }
 
-fn collect_top_gpu(procs: &[ProcessInfo], limit: usize) -> Vec<(u32, String, String)> {
+fn collect_top_gpu(procs: &[ProcessInfo], limit: usize, _lang: Lang) -> Vec<(u32, String, String)> {
     let any_real_util = procs.iter().any(|p| p.pid > 4 && p.gpu_percent >= 0.5);
     let any_real_vram = procs.iter().any(|p| p.pid > 4 && p.gpu_vram_bytes > 0);
     snapshot_top_gpu(procs, limit)
@@ -4484,7 +4969,7 @@ fn collect_top_gpu(procs: &[ProcessInfo], limit: usize) -> Vec<(u32, String, Str
                     format!("{:.1}%", e.gpu_pct)
                 }
             } else if any_real_vram {
-                format!("{:.0} MB 显存", e.gpu_vram_mb)
+                format!("{:.0} MB", e.gpu_vram_mb)
             } else {
                 format!("{:.0} MB", e.mem_mb)
             };

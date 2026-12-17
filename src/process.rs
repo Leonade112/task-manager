@@ -98,11 +98,12 @@ pub struct SystemPerfStats {
     pub top_gpu_proc: String,
 }
 
-/// 一次完整后台采集结果（系统性能概览 + 全量进程列表）
+/// 一次完整后台采集结果（系统性能概览 + 全量进程列表 + 网络连接快照）
 #[derive(Clone, Debug)]
 pub struct CollectResult {
     pub perf: SystemPerfStats,
     pub processes: Vec<ProcessInfo>,
+    pub raw_connections: Vec<crate::connections::RawConnection>,
 }
 
 /// 单个进程的完整深度采集信息（部分字段将在后续用于排序、筛选与批量操作）
@@ -153,6 +154,8 @@ pub struct ProcessInfo {
     pub group_label: String,
     /// 命中的规则/浏览器角色中文说明（供列表摘要列展示）
     pub rule_hint: String,
+    /// 浏览器精细分类结果（供双语动态渲染）
+    pub browser_info: Option<crate::rules::BrowserClassification>,
     /// 父进程名（如 WeChat.exe / Widgets.exe）
     pub parent_name: String,
     /// 父进程友好名称（优先中文文件描述或常见软件名，如“微信 / Steam / Widgets”）
@@ -364,6 +367,7 @@ impl ProcessCollector {
                         ..Default::default()
                     },
                     processes: Vec::new(),
+                    raw_connections: Vec::new(),
                 };
             }
         };
@@ -596,6 +600,7 @@ impl ProcessCollector {
                 group_key: String::new(),
                 group_label: String::new(),
                 rule_hint: String::new(),
+                browser_info: None,
                 parent_name: String::new(),
                 parent_friendly: String::new(),
                 family_window_owner: String::new(),
@@ -786,9 +791,12 @@ impl ProcessCollector {
             top_gpu_proc,
         };
 
+        let raw_connections = crate::connections::collect_raw_connections();
+
         CollectResult {
             perf,
             processes: results,
+            raw_connections,
         }
     }
 }
@@ -852,6 +860,28 @@ fn known_brand_label(token_lower: &str) -> Option<&'static str> {
         "searchhost.exe" => Some("Windows 搜索"),
         "phoneexperiencehost.exe" => Some("手机连接"),
         _ => None,
+    }
+}
+
+/// 将聚合软件家族显示名按界面语言本地化
+pub fn localize_family_label(label: &str, lang: crate::i18n::Lang) -> String {
+    match lang {
+        crate::i18n::Lang::ZhCn => label.to_owned(),
+        crate::i18n::Lang::EnUs => match label {
+            "微信" => "WeChat".to_owned(),
+            "抖音" => "Douyin".to_owned(),
+            "Win11 小组件" => "Win11 Widgets".to_owned(),
+            "UU加速器" => "UU Booster".to_owned(),
+            "钉钉" => "DingTalk".to_owned(),
+            "飞书" => "Feishu".to_owned(),
+            "网易云音乐" => "NetEase Cloud Music".to_owned(),
+            "QQ音乐" => "QQ Music".to_owned(),
+            "哔哩哔哩" => "Bilibili".to_owned(),
+            "Windows 搜索" => "Windows Search".to_owned(),
+            "手机连接" => "Phone Link".to_owned(),
+            "Windows 服务宿主 (svchost)" => "Windows Service Host (svchost)".to_owned(),
+            other => other.to_owned(),
+        },
     }
 }
 
